@@ -131,6 +131,11 @@ export interface ArrivalRow {
   date: string;
   /** HH:MM or HH:MM:SS */
   time: string;
+  /** Pidexx export: distance (m) and speed (m/min) as Pidexx calculated them, and the loft position. */
+  distanceM?: number;
+  speed?: number;
+  lat?: number;
+  lon?: number;
 }
 
 export interface BasketingRow {
@@ -145,6 +150,11 @@ export interface ManualRaceInput {
   members: readonly ManualMember[];
   arrivals: readonly ArrivalRow[];
   basketing: readonly BasketingRow[];
+  /**
+   * Distances come with each arrival (a Pidexx export), so lofts and the liberation site aren't needed and
+   * fanciers who aren't members yet are accepted (they are added on import).
+   */
+  givenDistances?: boolean;
 }
 
 /** Same fields as a stored Benzing sheet arrival. */
@@ -172,6 +182,8 @@ export interface ManualRaceResult {
   warnings: string[];
   minDistanceM: number | null;
   maxDistanceM: number | null;
+  /** Fanciers in the sheet who aren't members yet (only with given distances), with their loft if known. */
+  newMembers: { name: string; lat: number | null; lon: number | null }[];
 }
 
 export const normaliseRing = (ring: string) => ring.trim().toUpperCase().replace(/\s+/g, "-").replace(/-+/g, "-");
@@ -195,8 +207,21 @@ export function computeManualRace(input: ManualRaceInput): ManualRaceResult {
   const libTime = normaliseTime(lib.time);
   if (!libTime) errors.push("The race has no valid liberation time.");
 
-  const memberFor = (name: string, where: string) => {
+  const given = Boolean(input.givenDistances);
+  const newMembers = new Map<string, { name: string; lat: number | null; lon: number | null }>();
+  const memberFor = (name: string, where: string): ManualMember | undefined => {
     const m = members.get(key(name));
+    if (!m && given) {
+      const clean = name.trim().replace(/\s+/g, " ");
+      if (!clean) {
+        errors.push(`${where}: the fancier's name is empty.`);
+        return undefined;
+      }
+      const nm = { name: clean, lat: NaN, lon: NaN };
+      members.set(key(name), nm);
+      newMembers.set(clean, { name: clean, lat: null, lon: null });
+      return nm;
+    }
     if (!m) errors.push(`${where}: "${name}" is not a member of this club. Add them under Members, or fix the spelling.`);
     return m;
   };
@@ -214,7 +239,8 @@ export function computeManualRace(input: ManualRaceInput): ManualRaceResult {
     basketed.set(m.name, b.basketed);
   }
 
-  type Bird = { row: number; member: ManualMember; ring: string; date: string; time: string; seconds: number; distanceM: number };
+  const speedDiffs: { row: ArrivalRow; seconds: number; distanceM: number; theirs: number }[] = [];
+  type Bird = { row: number; member: ManualMember; ring: string; date: string; time: string; seconds: number; distanceM: number; official?: number };
   const birds: Bird[] = [];
   const rings = new Map<string, number>();
   const distanceFor = new Map<string, number>();
@@ -241,6 +267,11 @@ export function computeManualRace(input: ManualRaceInput): ManualRaceResult {
       errors.push(`${where}: ${m.name} has birds home but no birds basketed on the Basketing sheet.`);
       basketed.set(m.name, 0);
     }
+    const days = Math.round((Date.parse(`${a.date}T00:00:00Z`) - Date.parse(`${lib.date}T00:00:00Z`)) / 86400000);
+    if (days > 3) {
+      errors.push(`${where} (${ring}): arrival on ${a.date} is ${days} days after the race on ${lib.date}. Is this the right race?`);
+      continue;
+    }
     let seconds: number;
     try {
       seconds = flyingSeconds(lib.date, libTime, a.date, time, input.night);
@@ -248,19 +279,53 @@ export function computeManualRace(input: ManualRaceInput): ManualRaceResult {
       errors.push(`${where} (${ring}): ${(e as Error).message}.`);
       continue;
     }
-    birds.push({ row: a.row, member: m, ring, date: a.date, time, seconds, distanceM: distanceOf(m) });
+    let distanceM: number;
+    let officialSpeed: number | undefined;
+    if (given) {
+      if (!a.distanceM || !Number.isFinite(a.distanceM) || a.distanceM < 1000) {
+        errors.push(`${where} (${ring}): no distance.`);
+        continue;
+      }
+      distanceM = Math.round(a.distanceM);
+      const prev = distanceFor.get(m.name);
+      if (prev !== undefined && Math.abs(prev - distanceM) > 50) warnings.push(`${m.name} has birds with different distances (${prev / 1000} and ${distanceM / 1000} km).`);
+      if (prev === undefined) distanceFor.set(m.name, distanceM);
+      const nm = newMembers.get(m.name);
+      if (nm && nm.lat === null && Number.isFinite(a.lat) && Number.isFinite(a.lon)) Object.assign(nm, { lat: a.lat, lon: a.lon });
+      if (a.speed && Number.isFinite(a.speed)) {
+        const ours = speedMilli(distanceM, seconds) / 1000;
+        // Pidexx prints distances rounded to the metre but calculates with the exact one, so its speed is
+        // used when it agrees with ours (the club's official result); otherwise ours, with a warning.
+        if (Math.abs(ours - a.speed) / a.speed > 0.0005) speedDiffs.push({ row: a, seconds, distanceM, theirs: a.speed });
+        else officialSpeed = Math.round(a.speed * 1000);
+      }
+    } else {
+      distanceM = distanceOf(m);
+    }
+    birds.push({ row: a.row, member: m, ring, date: a.date, time, seconds, distanceM, official: officialSpeed });
+  }
+  if (speedDiffs.length && libTime) {
+    // Work out the liberation time the other calculator used, to say what is wrong.
+    const d = speedDiffs[0]!;
+    const flown = Math.round(d.distanceM / d.theirs * 60);
+    const implied = (Date.parse(`${d.row.date}T${normaliseTime(d.row.time)}Z`) - flown * 1000) % 86400000;
+    const t = new Date(implied < 0 ? implied + 86400000 : implied).toISOString().slice(11, 19);
+    warnings.push(
+      `${speedDiffs.length === 1 ? "1 speed in the file differs" : `${speedDiffs.length} speeds in the file differ`} from ours. The file seems to use liberation at ${t}; this race has ${libTime}. ` +
+        "The result below uses the race's time. If the race's time is wrong, fix it first.",
+    );
   }
 
   for (const [name, n] of basketed) {
     const home = birds.filter((b) => b.member.name === name).length;
     if (n > 0 && home > n) errors.push(`${name} has ${home} birds home but only ${n} basketed.`);
   }
-  for (const name of basketed.keys()) if (members.get(key(name))) distanceOf(members.get(key(name))!);
+  if (!given) for (const name of basketed.keys()) if (members.get(key(name))) distanceOf(members.get(key(name))!);
   for (const d of distanceFor.values()) if (d < 1000) warnings.push("A loft is less than 1 km from the liberation point. Check the coordinates.");
 
   // Fastest first; equal speeds: earlier clock time, then sheet order.
   const scored = birds
-    .map((b) => ({ ...b, speed: speedMilli(b.distanceM, b.seconds) }))
+    .map((b) => ({ ...b, speed: b.official ?? speedMilli(b.distanceM, b.seconds) }))
     .sort((x, y) => y.speed - x.speed || x.date.localeCompare(y.date) || x.time.localeCompare(y.time) || x.row - y.row);
   const loftCount = new Map<string, number>();
   const arrivals: ManualArrival[] = scored.map((b, i) => {
@@ -295,6 +360,7 @@ export function computeManualRace(input: ManualRaceInput): ManualRaceResult {
     warnings: [...new Set(warnings)],
     minDistanceM: dists.length ? Math.min(...dists) : null,
     maxDistanceM: dists.length ? Math.max(...dists) : null,
+    newMembers: ok ? [...newMembers.values()] : [],
   };
 }
 

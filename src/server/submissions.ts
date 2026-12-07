@@ -37,8 +37,9 @@ export async function submitInfo(db: D1Database, clubId: number) {
     uploadCodeSet: Boolean((c as { upload_code_hash?: string | null }).upload_code_hash),
     races: races.results.map((r) => ({
       id: r.id, name: r.name, date: r.race_date, kind: r.kind, liberationTime: r.liberation_time_local,
-      /** Site and liberation time are set, so the sheet can be checked against the race. */
-      ready: Boolean(r.location_id && r.liberation_time_local),
+      /** The liberation time is known, so a sheet can be checked (the template also needs the site). */
+      ready: Boolean(r.liberation_time_local),
+      hasSite: r.location_id !== null,
       published: r.published === 1,
     })),
     members: members.results.map((m) => m.name),
@@ -133,12 +134,14 @@ export async function getSubmission(db: D1Database, id: number) {
 }
 
 /** Imports a submitted sheet into a race (the one it was sent for, or one the admin picks). */
-export async function importSubmission(ctx: Ctx, id: number, raceIdInput: unknown, actor: string) {
+/** `edited`: the sheet as the admin checked it (e.g. birds basketed corrected); otherwise the rows as sent. */
+export async function importSubmission(ctx: Ctx, id: number, raceIdInput: unknown, actor: string, edited?: unknown) {
   const s = await getSubmission(ctx.db, id);
   if (s.status !== "pending") throw new UserError(`This sheet was already ${s.status}.`);
   const race = await raceOfClub(ctx.db, s.clubId, raceIdInput ?? s.raceId);
   if (!race) throw new UserError("Pick the race to import this sheet into.");
-  const res = await importManual({ ...ctx, clubId: s.clubId }, race.id, actor, { filename: s.filename, arrivals: s.arrivalRows, basketing: s.basketingRows });
+  const rows = edited ? { ...cleanUpload(edited), filename: s.filename } : { filename: s.filename, arrivals: s.arrivalRows, basketing: s.basketingRows };
+  const res = await importManual({ ...ctx, clubId: s.clubId }, race.id, actor, rows);
   await ctx.db.batch([
     ctx.db.prepare("UPDATE submission SET status = 'imported', race_id = ?, handled_at = ?, handled_by = ? WHERE id = ?").bind(race.id, iso(ctx.now()), actor, id),
     ctx.db.prepare("UPDATE alert SET resolved_at = ? WHERE source = 'submission' AND resolved_at IS NULL AND message LIKE ?").bind(iso(ctx.now()), `%${s.submittedBy} sent a race sheet%`),

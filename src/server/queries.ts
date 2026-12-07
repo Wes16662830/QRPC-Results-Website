@@ -74,6 +74,7 @@ function raceSummary(r: RaceRow, state: RaceState) {
     locationId: r.location_id,
     nightStart: r.night_start,
     nightEnd: r.night_end,
+    mirrorOf: r.mirror_of ?? null,
     state,
   };
 }

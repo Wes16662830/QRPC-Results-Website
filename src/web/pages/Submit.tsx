@@ -5,23 +5,19 @@
 import { useEffect, useState } from "react";
 import { ApiError, post } from "../api";
 import { useClub } from "../club";
-import { fmtDate, fmtKm, fmtSpeed } from "../format";
+import { fmtDate } from "../format";
 import { useApi } from "../hooks";
 import type { ParsedSheet } from "../admin/excel";
-import { Card, ErrorBox, Loading, Notice, PageTitle, TableWrap } from "../ui";
+import { PreviewTable, useSheetPreview } from "../admin/Clubs";
+import { PidexxBasketing } from "../admin/PidexxBasketing";
+import { Card, ErrorBox, Loading, Notice, PageTitle } from "../ui";
 
 interface SubmitInfo {
   club: { id: number; name: string; shortName: string };
   uploadCodeSet: boolean;
-  races: { id: number; name: string; date: string; kind: string; liberationTime: string | null; ready: boolean; published: boolean }[];
+  races: { id: number; name: string; date: string; kind: string; liberationTime: string | null; ready: boolean; hasSite: boolean; published: boolean }[];
   members: string[];
 }
-type Preview = {
-  errors: string[];
-  warnings: string[];
-  arrivals: { position: number; fancierName: string; ring: string; arrivalDay: number; arrivalTime: string; speed: number; distanceKm: number }[];
-  entries: { fancierName: string; basketed: number; returned: number }[];
-};
 
 const CODE_KEY = "qrpc.uploadCode";
 const read = (k: string) => {
@@ -56,37 +52,32 @@ export function SubmitPage() {
   const [note, setNote] = useState("");
   const [file, setFile] = useState<File | null>(null);
   const [sheet, setSheet] = useState<ParsedSheet | null>(null);
-  const [preview, setPreview] = useState<Preview | null>(null);
   const [problem, setProblem] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [sent, setSent] = useState<string | null>(null);
 
   const race = data?.races.find((r) => String(r.id) === raceId) ?? null;
 
-  // Re-check whenever the file, race or code changes.
+  // Read the file when it (or the race, for the default date) changes; the check runs from the parsed sheet.
   useEffect(() => {
-    setPreview(null);
+    setSheet(null);
     setProblem(null);
-    if (!file || !data) return;
+    if (!file) return;
     let stale = false;
-    void (async () => {
-      try {
-        const { readSheet } = await import("../admin/excel");
-        const parsed = await readSheet(file, race?.date ?? "");
-        if (stale) return;
-        setSheet(parsed);
-        if (race?.ready && code.trim()) {
-          const p = await post<Preview>("/api/submit/preview", { ...parsed, filename: file.name, raceId: race.id, code });
-          if (!stale) setPreview(p);
-        }
-      } catch (e) {
-        if (!stale) setProblem((e as Error).message);
-      }
-    })();
+    void import("../admin/excel")
+      .then(({ readSheet }) => readSheet(file, race?.date ?? ""))
+      .then((parsed) => !stale && setSheet(parsed))
+      .catch((e) => !stale && setProblem((e as Error).message));
     return () => {
       stale = true;
     };
-  }, [file, raceId, code, data]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [file, raceId]); // eslint-disable-line react-hooks/exhaustive-deps
+  const canCheck = Boolean(race?.ready && code.trim().length >= 6);
+  const { preview, failed, waiting } = useSheetPreview(
+    sheet,
+    (s) => post("/api/submit/preview", { ...s, filename: file?.name ?? "sheet.xlsx", raceId: race!.id, code }),
+    canCheck,
+  );
 
   async function template() {
     const { buildTemplate } = await import("../admin/excel");
@@ -125,7 +116,6 @@ export function SubmitPage() {
       setSent(`${file.name} was sent${race ? ` for ${race.name}` : ""}. The site admin will check it and publish the results.`);
       setFile(null);
       setSheet(null);
-      setPreview(null);
       setNote("");
     } catch (e) {
       setProblem(e instanceof ApiError ? e.message : String(e));
@@ -179,12 +169,12 @@ export function SubmitPage() {
               Download the empty template{race ? ` for ${race.name}` : ""}
             </button>
             <p className="mt-1 text-xs text-muted">
-              Basketing sheet: birds basketed per member (leave empty if they didn't send). Arrivals sheet: one row per bird home with ring and clock time
+              Club uses Pidexx? Send the Pidexx result export (.xlsx) as it is instead, and enter the birds basketed below. Template: basketing sheet: birds basketed per member (leave empty if they didn't send). Arrivals sheet: one row per bird home with ring and clock time
               (HH:MM:SS). Leave the date empty for birds home on liberation day.
             </p>
           </div>
           <label className="block sm:col-span-2">
-            Filled-in sheet (.xlsx)
+            Pidexx export or filled-in template (.xlsx)
             <input
               type="file"
               className="mt-1 block"
@@ -222,19 +212,28 @@ export function SubmitPage() {
       {sheet && (
         <Card title="Check before sending" className="mb-4">
           <p className="mb-2 text-sm">
-            {sheet.basketing.length} members basketed {sheet.basketing.reduce((s, b) => s + (Number(b.basketed) || 0), 0)} birds · {sheet.arrivals.length} birds home.
+            {sheet.basketing.length} member{sheet.basketing.length === 1 ? "" : "s"} basketed {sheet.basketing.reduce((s, b) => s + (Number(b.basketed) || 0), 0)} birds · {sheet.arrivals.length} bird{sheet.arrivals.length === 1 ? "" : "s"} home.
           </p>
+          {sheet.format === "pidexx" && (
+            <div className="mb-3">
+              <PidexxBasketing sheet={sheet} members={data.members} onChange={(basketing) => setSheet({ ...sheet, basketing })} />
+            </div>
+          )}
           {!race?.ready ? (
             <Notice tone="info">
-              {race ? "The admin hasn't set this race's liberation site and time yet, so" : "Without a race,"} speeds can't be checked here. You can still send it.
+              {race ? "This race has no liberation time yet (it comes from Benzing), so" : "Without a race,"} speeds can't be checked here. You can still send it.
             </Notice>
-          ) : !code.trim() ? (
+          ) : !canCheck ? (
             <Notice tone="info">Enter the upload code to check the sheet.</Notice>
+          ) : failed ? (
+            <Notice>{failed} You can still send it; the admin will sort it out.</Notice>
+          ) : !waiting ? (
+            <Notice tone="info">Enter the birds basketed for every fancier to check the result.</Notice>
           ) : !preview ? (
             <Loading />
           ) : preview.errors.length ? (
             <Notice>
-              <strong>{preview.errors.length} problem(s).</strong> Fix them in the sheet and choose it again. If it's a missing member or loft, send it anyway and say so in the note.
+              <strong>{preview.errors.length} problem(s).</strong> Fix them and choose the file again. If it's a missing member or loft, send it anyway and say so in the note.
               <ul className="mt-1 list-disc pl-5">
                 {preview.errors.slice(0, 20).map((e) => (
                   <li key={e}>{e}</li>
@@ -243,36 +242,17 @@ export function SubmitPage() {
             </Notice>
           ) : (
             <>
-              <p className="mb-2 text-sm text-good">The sheet checks out. Top of the result (provisional):</p>
-              <TableWrap>
-                <table className="data">
-                  <thead>
-                    <tr>
-                      <th>Pos</th>
-                      <th>Fancier</th>
-                      <th>Ring</th>
-                      <th>Arrival</th>
-                      <th>Distance</th>
-                      <th>Speed</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {preview.arrivals.slice(0, 10).map((a) => (
-                      <tr key={a.ring}>
-                        <td>{a.position}</td>
-                        <td>{a.fancierName}</td>
-                        <td className="font-mono text-xs">{a.ring}</td>
-                        <td>
-                          {a.arrivalDay > 1 ? `Day ${a.arrivalDay} ` : ""}
-                          {a.arrivalTime}
-                        </td>
-                        <td>{fmtKm(a.distanceKm)}</td>
-                        <td>{fmtSpeed(a.speed)}</td>
-                      </tr>
+              {preview.warnings.length > 0 && (
+                <div className="mb-2">
+                  <Notice>
+                    {preview.warnings.map((w) => (
+                      <div key={w}>{w}</div>
                     ))}
-                  </tbody>
-                </table>
-              </TableWrap>
+                  </Notice>
+                </div>
+              )}
+              <p className="mb-2 text-sm text-good">The sheet checks out. Top of the result (provisional):</p>
+              <PreviewTable preview={preview} rows={10} />
             </>
           )}
           <button

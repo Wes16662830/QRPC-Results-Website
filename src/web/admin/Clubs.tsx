@@ -9,6 +9,7 @@ import type { RaceSummary } from "../types";
 import { Card, ErrorBox, Loading, Notice, PageTitle, TableWrap } from "../ui";
 import { useAction } from "./Admin";
 import type { ParsedSheet } from "./excel";
+import { basketingComplete, PidexxBasketing } from "./PidexxBasketing";
 
 export interface Member {
   id: number;
@@ -462,6 +463,8 @@ export function RaceSetupForm({ race, onSaved }: { race: RaceSummary | null; onS
   const locations = useApi<Location[]>("/api/admin/locations");
   const [v, setV] = useState<RaceForm>(() => formFrom(race));
   const save = useAction();
+  /** Copies of QRPC races take name, date, type and liberation time from Benzing. */
+  const fixed = Boolean(race?.mirrorOf);
   const body = {
     name: v.name,
     date: v.date,
@@ -485,15 +488,16 @@ export function RaceSetupForm({ race, onSaved }: { race: RaceSummary | null; onS
     >
       <label className="block sm:col-span-2">
         Race name
-        <input className="input mt-1" value={v.name} onChange={(e) => setV({ ...v, name: e.target.value })} placeholder="e.g. Mooi River" />
+        <input className="input mt-1" disabled={fixed} value={v.name} onChange={(e) => setV({ ...v, name: e.target.value })} placeholder="e.g. Mooi River" />
+        {fixed && <span className="mt-0.5 block text-xs text-muted">Copied from QRPC's Benzing race: name, date, type and liberation time follow Benzing.</span>}
       </label>
       <label className="block">
         Date
-        <input className="input mt-1" type="date" value={v.date} onChange={(e) => setV({ ...v, date: e.target.value })} />
+        <input className="input mt-1" type="date" disabled={fixed} value={v.date} onChange={(e) => setV({ ...v, date: e.target.value })} />
       </label>
       <label className="block">
         Type
-        <select className="input mt-1" value={v.kind} onChange={(e) => setV({ ...v, kind: e.target.value as RaceForm["kind"] })}>
+        <select className="input mt-1" disabled={fixed} value={v.kind} onChange={(e) => setV({ ...v, kind: e.target.value as RaceForm["kind"] })}>
           <option value="race">Race</option>
           <option value="training">Training/Toss</option>
         </select>
@@ -511,10 +515,11 @@ export function RaceSetupForm({ race, onSaved }: { race: RaceSummary | null; onS
         <Link to="/admin/sites" className="mt-0.5 block text-xs text-muted underline">
           Add or edit liberation sites
         </Link>
+        <span className="block text-xs text-muted">Needed for the template sheet, not for a Pidexx export.</span>
       </label>
       <label className="block">
         Liberation time
-        <input className="input mt-1" type="time" step={1} value={v.liberationTime} onChange={(e) => setV({ ...v, liberationTime: e.target.value })} />
+        <input className="input mt-1" type="time" step={1} disabled={fixed} value={v.liberationTime} onChange={(e) => setV({ ...v, liberationTime: e.target.value })} />
       </label>
       <div className="block">
         Night hours (clock stops)
@@ -563,41 +568,103 @@ type Preview = {
   warnings: string[];
   arrivals: { position: number; fancierName: string; ring: string; arrivalDay: number; arrivalTime: string; speed: number; distanceKm: number; loftOrder: number; loftBasketed: number }[];
   entries: { fancierName: string; basketed: number; returned: number; distanceKm: number }[];
+  newMembers: string[];
 };
 
-/** Template download, file upload, check (preview) and import for one race. */
+type Sheet = ParsedSheet & { filename: string };
+const sheetFormat = (arrivals: ParsedSheet["arrivals"]): ParsedSheet["format"] => (arrivals.some((a) => a.distanceM !== undefined) ? "pidexx" : "template");
+
+/**
+ * Checks a sheet against a race whenever it changes (a Pidexx export once every fancier has birds basketed).
+ * Shared by the admin import card and the secretary's submit page.
+ */
+export function useSheetPreview(sheet: ParsedSheet | null, check: (s: ParsedSheet) => Promise<Preview>, enabled = true) {
+  const [preview, setPreview] = useState<Preview | null>(null);
+  const [failed, setFailed] = useState<string | null>(null);
+  const waiting = Boolean(sheet && enabled && (sheet.format !== "pidexx" || basketingComplete(sheet)));
+  useEffect(() => {
+    setPreview(null);
+    setFailed(null);
+    if (!sheet || !waiting) return;
+    let stale = false;
+    const t = setTimeout(() => {
+      check(sheet)
+        .then((p) => !stale && setPreview(p))
+        .catch((e) => !stale && setFailed((e as Error).message));
+    }, 350);
+    return () => {
+      stale = true;
+      clearTimeout(t);
+    };
+  }, [sheet, waiting]); // eslint-disable-line react-hooks/exhaustive-deps
+  return { preview, failed, waiting };
+}
+
+export function PreviewTable({ preview, rows = 15 }: { preview: Preview; rows?: number }) {
+  return (
+    <TableWrap>
+      <table className="data">
+        <thead>
+          <tr>
+            <th>Pos</th>
+            <th>Fancier</th>
+            <th>Ring</th>
+            <th>Arrival</th>
+            <th>Distance</th>
+            <th>Speed</th>
+          </tr>
+        </thead>
+        <tbody>
+          {preview.arrivals.slice(0, rows).map((a) => (
+            <tr key={a.ring}>
+              <td>{a.position}</td>
+              <td>{a.fancierName}</td>
+              <td className="font-mono text-xs">{a.ring}</td>
+              <td>
+                {a.arrivalDay > 1 ? `Day ${a.arrivalDay} ` : ""}
+                {a.arrivalTime}
+              </td>
+              <td>{fmtKm(a.distanceKm)}</td>
+              <td>{fmtSpeed(a.speed)}</td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </TableWrap>
+  );
+}
+
+/** Template download, file upload (template or Pidexx export), check (preview) and import for one race. */
 export function ImportCard({ race, onImported }: { race: RaceSummary; onImported: () => Promise<void> | void }) {
   const { club } = useClub();
-  const [sheet, setSheet] = useState<(ParsedSheet & { filename: string }) | null>(null);
-  const [preview, setPreview] = useState<Preview | null>(null);
+  const [sheet, setSheet] = useState<Sheet | null>(null);
   const [readError, setReadError] = useState<string | null>(null);
   /** The sheet came from the drop-off page (importing it also marks it handled). */
   const [fromSubmission, setFromSubmission] = useState<number | null>(null);
   const act = useAction();
-  const ready = Boolean(race.locationId && race.liberationTime);
+  const ready = Boolean(race.liberationTime);
   const subs = useApi<Submission[]>("/api/admin/submissions");
+  const members = useApi<Member[]>("/api/admin/members");
   const waiting = (subs.data ?? []).filter((x) => x.status === "pending" && (x.raceId === race.id || x.raceId === null));
+  const { preview, failed } = useSheetPreview(sheet, (s) => post<Preview>(`/api/admin/races/${race.id}/preview`, s));
 
   async function checkSubmission(id: number) {
     setSheet(null);
-    setPreview(null);
     setReadError(null);
     try {
       const s = await get<SubmissionDetail>(`/api/admin/submissions/${id}`);
-      const parsed = { arrivals: s.arrivalRows, basketing: s.basketingRows, filename: s.filename };
-      setSheet(parsed);
+      setSheet({ arrivals: s.arrivalRows, basketing: s.basketingRows, filename: s.filename, format: sheetFormat(s.arrivalRows) });
       setFromSubmission(id);
-      setPreview(await post<Preview>(`/api/admin/races/${race.id}/preview`, parsed));
     } catch (e) {
       setReadError((e as Error).message);
     }
   }
 
   async function template() {
-    const [{ buildTemplate }, members, locations] = await Promise.all([import("./excel"), get<Member[]>("/api/admin/members"), get<Location[]>("/api/admin/locations")]);
+    const [{ buildTemplate }, list, locations] = await Promise.all([import("./excel"), get<Member[]>("/api/admin/members"), get<Location[]>("/api/admin/locations")]);
     const blob = await buildTemplate(
       { name: race.name, date: race.date, liberationTime: race.liberationTime, liberationPoint: locations.find((l) => l.id === race.locationId)?.name ?? null, clubName: club?.name ?? "" },
-      members.filter((m) => m.active).map((m) => m.name),
+      list.filter((m) => m.active).map((m) => m.name),
     );
     const a = document.createElement("a");
     a.href = URL.createObjectURL(blob);
@@ -609,14 +676,11 @@ export function ImportCard({ race, onImported }: { race: RaceSummary; onImported
   async function choose(file: File | undefined) {
     setFromSubmission(null);
     setSheet(null);
-    setPreview(null);
     setReadError(null);
     if (!file) return;
     try {
       const { readSheet } = await import("./excel");
-      const parsed = await readSheet(file, race.date);
-      setSheet({ ...parsed, filename: file.name });
-      setPreview(await post<Preview>(`/api/admin/races/${race.id}/preview`, { ...parsed, filename: file.name }));
+      setSheet({ ...(await readSheet(file, race.date)), filename: file.name });
     } catch (e) {
       setReadError((e as Error).message);
     }
@@ -626,17 +690,17 @@ export function ImportCard({ race, onImported }: { race: RaceSummary; onImported
     <Card title="Results spreadsheet" className="mb-4">
       {!ready && (
         <div className="mb-3">
-          <Notice>Set the liberation site and time above before importing.</Notice>
+          <Notice>{race.mirrorOf ? "The liberation time comes from Benzing once QRPC's race is liberated." : "Set the liberation time above before importing."}</Notice>
         </div>
       )}
       <ol className="mb-3 list-decimal space-y-1 pl-5 text-sm">
         <li>
+          Either a <strong>Pidexx result export</strong> (.xlsx) as it comes out of Pidexx, or{" "}
           <button className="underline" onClick={() => void template().catch((e) => setReadError((e as Error).message))}>
-            Download the template for this race
+            the template for this race
           </button>{" "}
-          (members are listed; add new members first).
+          filled in (members are listed; it needs the liberation site and members' lofts).
         </li>
-        <li>Fill in birds basketed per member and one row per bird home with its clock time.</li>
         <li>Upload it here. The site checks every row and shows the result before anything is saved.</li>
       </ol>
       {waiting.length > 0 && (
@@ -666,16 +730,25 @@ export function ImportCard({ race, onImported }: { race: RaceSummary; onImported
         onChange={(e) => void choose(e.target.files?.[0])}
       />
       {race.hasImport && !sheet && <p className="mt-2 text-xs text-muted">A sheet has been imported. Uploading a new one replaces it (the old one stays in the audit log).</p>}
-      {readError && (
+      {(readError || failed) && (
         <div className="mt-3">
-          <ErrorBox error={readError} />
+          <ErrorBox error={(readError || failed)!} />
+        </div>
+      )}
+      {sheet?.format === "pidexx" && (
+        <div className="mt-4">
+          <PidexxBasketing
+            sheet={sheet}
+            members={(members.data ?? []).filter((m) => m.active).map((m) => m.name)}
+            onChange={(basketing) => setSheet({ ...sheet, basketing })}
+          />
         </div>
       )}
       {preview && sheet && (
         <div className="mt-4">
           {preview.errors.length > 0 ? (
             <Notice>
-              <strong>{preview.errors.length} problem(s) – fix the sheet and upload it again:</strong>
+              <strong>{preview.errors.length} problem(s){sheet.format === "pidexx" ? "" : " – fix the sheet and upload it again"}:</strong>
               <ul className="mt-1 list-disc pl-5">
                 {preview.errors.slice(0, 30).map((e) => (
                   <li key={e}>{e}</li>
@@ -693,45 +766,22 @@ export function ImportCard({ race, onImported }: { race: RaceSummary; onImported
                   </Notice>
                 </div>
               )}
+              {preview.newMembers.length > 0 && (
+                <p className="mb-2 text-sm">
+                  New members, added on import{sheet.format === "pidexx" ? " with the loft position from the file" : ""}: {preview.newMembers.join(", ")}.
+                </p>
+              )}
               <p className="mb-2 text-sm">
                 <strong>{sheet.filename}</strong>: {preview.entries.length} fanciers, {preview.entries.reduce((s, e) => s + e.basketed, 0)} birds basketed,{" "}
                 {preview.arrivals.length} home. Check the top of the result:
               </p>
-              <TableWrap>
-                <table className="data">
-                  <thead>
-                    <tr>
-                      <th>Pos</th>
-                      <th>Fancier</th>
-                      <th>Ring</th>
-                      <th>Arrival</th>
-                      <th>Distance</th>
-                      <th>Speed</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {preview.arrivals.slice(0, 15).map((a) => (
-                      <tr key={a.ring}>
-                        <td>{a.position}</td>
-                        <td>{a.fancierName}</td>
-                        <td className="font-mono text-xs">{a.ring}</td>
-                        <td>
-                          {a.arrivalDay > 1 ? `Day ${a.arrivalDay} ` : ""}
-                          {a.arrivalTime}
-                        </td>
-                        <td>{fmtKm(a.distanceKm)}</td>
-                        <td>{fmtSpeed(a.speed)}</td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </TableWrap>
+              <PreviewTable preview={preview} />
               <details className="mt-2 text-sm">
                 <summary className="cursor-pointer text-muted">Distances and birds per fancier</summary>
                 <ul className="mt-1">
                   {preview.entries.map((e) => (
                     <li key={e.fancierName}>
-                      {e.fancierName}: {fmtKm(e.distanceKm)} · {e.returned}/{e.basketed} home
+                      {e.fancierName}: {e.distanceKm ? fmtKm(e.distanceKm) : "no bird home"} · {e.returned}/{e.basketed} home
                     </li>
                   ))}
                 </ul>
@@ -743,12 +793,12 @@ export function ImportCard({ race, onImported }: { race: RaceSummary; onImported
                   void act.run(async () => {
                     const r = await post<{ changed: boolean; warnings: string[] }>(
                       fromSubmission ? `/api/admin/submissions/${fromSubmission}/import` : `/api/admin/races/${race.id}/import`,
-                      fromSubmission ? { raceId: race.id } : sheet,
+                      fromSubmission ? { raceId: race.id, sheet } : sheet,
                     );
                     setSheet(null);
                     setFromSubmission(null);
                     subs.reload();
-                    setPreview(null);
+                    members.reload();
                     await onImported();
                     return r;
                   }, (r) => {

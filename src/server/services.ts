@@ -9,7 +9,7 @@ import { applyDistanceFactor, distanceFactor, raceAverageM } from "../core/scori
 import { getSystem, MissingRaceSettings, usesBaseRace } from "../core/scoring/systems";
 import { BenzingClient, BenzingError, type ClubRef } from "./benzingClient";
 import type { D1Database } from "./env";
-import { importManual, rebuildJoint } from "./clubs";
+import { importManual, mirrorRaces, rebuildJoint } from "./clubs";
 
 // ---------- shared types ----------
 
@@ -55,6 +55,8 @@ export interface RaceRow {
   live_mode: "auto" | "on" | "off";
   live_last_polled_at: string | null;
   synced_at: string | null;
+  /** A spreadsheet or joint club's copy of this Benzing race. */
+  mirror_of: number | null;
 }
 
 export interface CompetitionRow {
@@ -330,6 +332,7 @@ export async function syncRaces(ctx: Ctx, season: number, actor: string): Promis
     throw new UserError(`Benzing race list failed: ${(e as Error).message}`, 502);
   }
   await upsertRaces(ctx.db, ctx.clubId, [...races.map((r) => ({ r, kind: "race" as const })), ...trainings.map((r) => ({ r, kind: "training" as const }))], now);
+  await mirrorRaces(ctx.db, season);
   await audit(ctx.db, now, actor, "sync-races", "season", season, { races: races.length, trainings: trainings.length });
   return { races: races.length, trainings: trainings.length };
 }

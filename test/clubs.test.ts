@@ -143,7 +143,9 @@ describe("spreadsheet import", () => {
     const s = setup();
     const { ctx } = await manualClubWithRace(s);
     const { id } = await createManualRace(ctx, { name: "Training 1", date: "2026-05-01", kind: "training" }, ADMIN);
-    await expect(previewImport(ctx, id as number, upload)).rejects.toThrow(/liberation site/);
+    await expect(previewImport(ctx, id as number, upload)).rejects.toThrow(/no liberation time/);
+    const { id: noSite } = await createManualRace(ctx, { name: "Training 2", date: "2026-05-02", kind: "training", liberationTime: "08:00" }, ADMIN);
+    await expect(previewImport(ctx, noSite as number, upload)).rejects.toThrow(/liberation site/);
     await expect(createManualRace(ctx, { name: "X", date: "2026-05-01", nightStart: "06:00", nightEnd: "18:00" }, ADMIN)).rejects.toThrow(/evening/);
     await deleteRace(ctx, id as number, ADMIN);
   });
@@ -160,7 +162,8 @@ describe("joint races", () => {
     const jctx: Ctx = { ...s.base, clubId: jointId };
     await expect(createJointRace(jctx, { sourceRaceIds: [mooi] }, ADMIN)).rejects.toThrow(/at least two/);
     const { id: joint } = await createJointRace(jctx, { sourceRaceIds: [mooi, raceId] }, ADMIN);
-    await expect(calculateResults(jctx, joint, ADMIN)).rejects.toThrow(/No results yet for KPC Mooi River/);
+    // A club without results yet is left out, with a warning.
+    expect((await calculateResults(jctx, joint, ADMIN)).warnings.join()).toMatch(/KPC has no results for Mooi River/);
 
     await importManual(ctx, raceId, ADMIN, upload);
     s.reset();

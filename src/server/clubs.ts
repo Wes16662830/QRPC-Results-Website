@@ -66,6 +66,8 @@ export async function createClub(ctx: Ctx, input: { name?: string; shortName?: s
   const id = await insertClub(ctx, name, shortName, "manual", actor);
   let jointId = clubs.find((c) => c.source === "joint")?.id ?? null;
   if (jointId === null) jointId = await insertClub(ctx, "Joint results", "Joint", "joint", actor);
+  // The new club flies QRPC's races: copy this season's (older seasons are copied when they are synced).
+  await mirrorRaces(ctx.db, Number(iso(ctx.now()).slice(0, 4)));
   return { id, jointId };
 }
 
@@ -140,11 +142,53 @@ export async function saveLocation(ctx: Ctx, input: { id?: number; name?: string
     return { id: input.id };
   }
   const res = await ctx.db.prepare("INSERT INTO location (name, lat, lon) VALUES (?, ?, ?)").bind(name, lat, lon).run();
+  // Copied races at a site of this name use it from now on.
+  await ctx.db
+    .prepare("UPDATE race SET location_id = ? WHERE location_id IS NULL AND mirror_of IS NOT NULL AND lower(trim(?)) IN (lower(trim(COALESCE(liberation_point, ''))), lower(trim(name)))")
+    .bind(res.meta.last_row_id, name)
+    .run();
   await audit(ctx.db, ctx.now(), actor, "location-create", "location", res.meta.last_row_id, { name, lat, lon });
   return { id: res.meta.last_row_id };
 }
 
 // ---------- races (manual and joint clubs) ----------
+
+const SITE_MATCH = `(SELECT l.id FROM location l WHERE lower(trim(l.name)) IN (lower(trim(COALESCE(s.liberation_point, ''))), lower(trim(s.name))) ORDER BY l.id LIMIT 1)`;
+
+/**
+ * Every club flies QRPC's races, so each Benzing race of the season gets a copy in every spreadsheet club and
+ * in the joint club (linked to QRPC's race and the clubs' copies). Copies follow the Benzing race's name, date,
+ * liberation time and kind; their liberation site and night hours are set by the admin. One D1 query.
+ */
+export async function mirrorRaces(db: D1Database, season: number) {
+  await db.batch([
+    db
+      .prepare(
+        `INSERT INTO race (club_id, benzing_race_id, season, race_number, name, slug, race_date, liberation_time_local, liberation_point, kind, included, live_mode, mirror_of, location_id)
+         SELECT c.id, -1000000 - s.id, s.season, s.race_number, s.name, s.slug, s.race_date, s.liberation_time_local, s.liberation_point, s.kind, s.included, 'off', s.id, ${SITE_MATCH}
+         FROM race s JOIN club sc ON sc.id = s.club_id AND sc.source = 'benzing' CROSS JOIN club c
+         WHERE c.source IN ('manual', 'joint') AND s.season = ? AND s.kind = 'race'
+           AND NOT EXISTS (SELECT 1 FROM race m WHERE m.club_id = c.id AND m.mirror_of = s.id)`,
+      )
+      .bind(season),
+    db
+      .prepare(
+        `UPDATE race SET (season, race_number, name, slug, race_date, liberation_time_local, liberation_point, kind) =
+           (SELECT s.season, s.race_number, s.name, s.slug, s.race_date, s.liberation_time_local, COALESCE(s.liberation_point, race.liberation_point), s.kind FROM race s WHERE s.id = race.mirror_of),
+         location_id = COALESCE(location_id, (SELECT ${SITE_MATCH} FROM race s WHERE s.id = race.mirror_of))
+         WHERE mirror_of IN (SELECT id FROM race WHERE season = ?)`,
+      )
+      .bind(season),
+    db
+      .prepare(
+        `INSERT OR IGNORE INTO joint_link (joint_race_id, source_race_id)
+         SELECT j.id, s.id FROM race j JOIN club jc ON jc.id = j.club_id AND jc.source = 'joint'
+         JOIN race s ON s.id = j.mirror_of OR s.mirror_of = j.mirror_of JOIN club sc ON sc.id = s.club_id AND sc.source IN ('benzing', 'manual')
+         WHERE j.season = ? AND j.mirror_of IS NOT NULL`,
+      )
+      .bind(season),
+  ]);
+}
 
 export interface RaceInput {
   name?: string;
@@ -195,6 +239,8 @@ export async function updateManualRace(ctx: Ctx, raceId: number, input: RaceInpu
   const race = await getRace(ctx.db, raceId);
   await manualClub(ctx.db, race.club_id);
   const f = raceFields(input);
+  // A copy of a QRPC race keeps Benzing's name, date, kind and liberation time; only site and night hours are set here.
+  if (race.mirror_of) Object.assign(f, { name: race.name, date: race.race_date, kind: race.kind, time: race.liberation_time_local, season: race.season });
   const loc = input.locationId ? await ctx.db.prepare("SELECT name FROM location WHERE id = ?").bind(input.locationId).first<{ name: string }>() : null;
   if (input.locationId && !loc) throw new UserError("Liberation site not found.");
   await ctx.db
@@ -212,6 +258,7 @@ export async function deleteRace(ctx: Ctx, raceId: number, actor: string) {
   const race = await getRace(ctx.db, raceId);
   const c = await getClub(ctx.db, race.club_id);
   if (c.source === "benzing") throw new UserError("Benzing races come from Benzing; mark them as training or leave them out instead.");
+  if (race.mirror_of) throw new UserError("This race is copied from QRPC's Benzing race and comes back on the next sync. Leave it empty instead.");
   if (await ctx.db.prepare("SELECT 1 FROM race_calc WHERE race_id = ?").bind(raceId).first()) {
     throw new UserError("This race already has results. It can't be deleted; mark it as training or leave it out of the championship instead.");
   }
@@ -241,33 +288,47 @@ export function cleanUpload(raw: unknown): ImportUpload {
   if (!Array.isArray(u.arrivals) || !Array.isArray(u.basketing)) throw new UserError("The import needs an Arrivals and a Basketing sheet.");
   if (u.arrivals.length > 5000 || u.basketing.length > 500) throw new UserError("That sheet is too big for one race.");
   const str = (v: unknown) => (v === null || v === undefined ? "" : String(v)).trim();
+  /** Optional numbers (Pidexx exports): kept only when they are real numbers. */
+  const num = (k: string, v: unknown) => (typeof v === "number" && Number.isFinite(v) ? { [k]: v } : {});
   return {
     filename: str(u.filename).slice(0, 200) || "upload.xlsx",
-    arrivals: u.arrivals.map((a, i) => ({ row: Number(a?.row) || i + 2, fancier: str(a?.fancier), ring: str(a?.ring), date: str(a?.date), time: str(a?.time) })),
+    arrivals: u.arrivals.map((a, i) => ({
+      row: Number(a?.row) || i + 2, fancier: str(a?.fancier), ring: str(a?.ring), date: str(a?.date), time: str(a?.time),
+      ...num("distanceM", a?.distanceM), ...num("speed", a?.speed), ...num("lat", a?.lat), ...num("lon", a?.lon),
+    })),
     basketing: u.basketing.map((b, i) => ({ row: Number(b?.row) || i + 2, fancier: str(b?.fancier), basketed: Number(b?.basketed) })),
   };
 }
 
+/** A Pidexx export carries each bird's distance; the template doesn't. */
+export const givenDistances = (u: ImportUpload) => u.arrivals.some((a) => a.distanceM !== undefined);
+
 async function computeFor(db: D1Database, race: RaceRow, upload: ImportUpload) {
-  if (!race.location_id) throw new UserError("Set the liberation site for this race first.");
-  if (!race.liberation_time_local) throw new UserError("Set the liberation time for this race first.");
-  const loc = await db.prepare("SELECT name, lat, lon FROM location WHERE id = ?").bind(race.location_id).first<{ name: string; lat: number; lon: number }>();
-  if (!loc) throw new UserError("The race's liberation site no longer exists.");
+  const given = givenDistances(upload);
+  if (!race.liberation_time_local) throw new UserError("The race has no liberation time yet. It comes from Benzing once QRPC's race is liberated (or set it on the race page).");
+  if (!race.location_id && !given) throw new UserError("Set the liberation site for this race first (the race page in admin). A Pidexx export doesn't need it.");
+  const loc = race.location_id
+    ? await db.prepare("SELECT name, lat, lon FROM location WHERE id = ?").bind(race.location_id).first<{ name: string; lat: number; lon: number }>()
+    : null;
+  if (!loc && !given) throw new UserError("The race's liberation site no longer exists.");
   const members = await db
     .prepare("SELECT name, loft_lat, loft_lon FROM fancier WHERE club_id = ?")
     .bind(race.club_id)
     .all<{ name: string; loft_lat: number | null; loft_lon: number | null }>();
   const noCoords = members.results.filter((m) => m.loft_lat === null || m.loft_lon === null).map((m) => m.name);
   const result = computeManualRace({
-    liberation: { lat: loc.lat, lon: loc.lon, date: race.race_date, time: race.liberation_time_local },
+    liberation: { lat: loc?.lat ?? NaN, lon: loc?.lon ?? NaN, date: race.race_date, time: race.liberation_time_local },
     night: race.night_start && race.night_end ? { start: race.night_start, end: race.night_end } : null,
-    members: members.results.filter((m) => m.loft_lat !== null && m.loft_lon !== null).map((m) => ({ name: m.name, lat: m.loft_lat!, lon: m.loft_lon! })),
+    members: given
+      ? members.results.map((m) => ({ name: m.name, lat: m.loft_lat ?? NaN, lon: m.loft_lon ?? NaN }))
+      : members.results.filter((m) => m.loft_lat !== null && m.loft_lon !== null).map((m) => ({ name: m.name, lat: m.loft_lat!, lon: m.loft_lon! })),
     arrivals: upload.arrivals,
     basketing: upload.basketing,
+    givenDistances: given,
   });
   // A member without loft coordinates shows up as "not a member": say why.
   if (noCoords.length) result.errors = result.errors.map((e) => (noCoords.some((n) => e.includes(`"${n}"`)) ? `${e} (This member has no loft coordinates yet.)` : e));
-  return { result, location: loc };
+  return { result, location: loc, given };
 }
 
 /** Checks a spreadsheet and shows the result it would give. Nothing is stored. */
@@ -280,6 +341,7 @@ export async function previewImport(ctx: Ctx, raceId: number, raw: unknown) {
     warnings: result.warnings,
     arrivals: result.arrivals.map((a) => ({ ...a, speed: a.speedMilli / 1000, distanceKm: a.distanceM / 1000 })),
     entries: result.entries.map((e) => ({ ...e, distanceKm: e.distanceM / 1000 })),
+    newMembers: result.newMembers.map((m) => m.name),
   };
 }
 
@@ -315,16 +377,31 @@ export async function importManual(ctx: Ctx, raceId: number, actor: string, raw:
       .run();
   }
   const ids = await upsertFanciers(ctx.db, race.club_id, result.entries.map((e) => ({ name: e.fancierName, benzingId: null })));
+  // A Pidexx export carries each loft's position: fill in members who have none yet.
+  const lofts = new Map<number, { lat: number; lon: number }>();
+  for (const a of upload.arrivals) {
+    const id = [...ids].find(([n]) => n.toLowerCase() === a.fancier.trim().replace(/\s+/g, " ").toLowerCase())?.[1];
+    if (id !== undefined && a.lat !== undefined && a.lon !== undefined && !lofts.has(id)) lofts.set(id, { lat: a.lat, lon: a.lon });
+  }
+  if (lofts.size) {
+    await ctx.db.batch(
+      [...lofts].map(([id, c]) => ctx.db.prepare("UPDATE fancier SET loft_lat = ?, loft_lon = ? WHERE id = ? AND loft_lat IS NULL").bind(c.lat, c.lon, id)),
+    );
+  }
   const basketedTotal = result.entries.reduce((s, e) => s + e.basketed, 0);
-  await storeSheet(ctx.db, race, result.arrivals, { liberationPoint: location.name, liberationTime: race.liberation_time_local, date: race.race_date }, `import:${upload.filename}`, now, [
+  const point = location?.name ?? race.liberation_point;
+  await storeSheet(ctx.db, race, result.arrivals, { liberationPoint: point, liberationTime: race.liberation_time_local, date: race.race_date }, `import:${upload.filename}`, now, [
     ...result.entries.map((e) => ({ fancierId: ids.get(e.fancierName)!, basketed: e.basketed, returned: e.returned })),
   ], {
-    basketed: basketedTotal, fanciers: result.entries.length, minM: result.minDistanceM, maxM: result.maxDistanceM, point: location.name,
+    basketed: basketedTotal, fanciers: result.entries.length, minM: result.minDistanceM, maxM: result.maxDistanceM, point,
   });
-  await audit(ctx.db, now, actor, raw === null ? "manual-recompute" : "manual-import", "race", raceId, { filename: upload.filename, arrivals: result.arrivals.length, basketed: basketedTotal });
+  await audit(ctx.db, now, actor, raw === null ? "manual-recompute" : "manual-import", "race", raceId, {
+    filename: upload.filename, arrivals: result.arrivals.length, basketed: basketedTotal, format: givenDistances(upload) ? "pidexx" : "template", newMembers: result.newMembers.map((m) => m.name),
+  });
   const updated = await getRace(ctx.db, raceId);
   const drafts = await createDrafts(ctx.db, updated, actor, now, []);
-  const warnings = [...result.warnings, ...(await jointWarning(ctx.db, raceId))];
+  const added = result.newMembers.length ? [`Added as new members: ${result.newMembers.map((m) => m.name).join(", ")}.`] : [];
+  const warnings = [...result.warnings, ...added, ...(await jointWarning(ctx.db, raceId))];
   return { drafts, changed: drafts.some((d) => d.changed), warnings };
 }
 
@@ -417,8 +494,9 @@ export async function rebuildJoint(ctx: Ctx, raceId: number, actor: string) {
     .all<{ id: number; name: string; basketed_total: number | null; min_distance_m: number | null; max_distance_m: number | null; short_name: string; arrivals_json: string | null }>();
   if (links.results.length === 0) throw new UserError("This joint race has no club races linked.");
   const missing = links.results.filter((l) => !l.arrivals_json);
-  if (missing.length) throw new UserError(`No results yet for ${missing.map((m) => `${m.short_name} ${m.name}`).join(", ")}. Calculate that race first.`);
-  const sheets = links.results.map((l) => JSON.parse(l.arrivals_json!) as StoredArrival[]);
+  const present = links.results.filter((l) => l.arrivals_json);
+  if (present.length === 0) throw new UserError("None of the clubs has results for this race yet. Calculate their races first.");
+  const sheets = present.map((l) => JSON.parse(l.arrivals_json!) as StoredArrival[]);
   const merged = mergeJoint(sheets);
 
   // Basketed / returned: every fancier of every linked race (also those with no birds home).
@@ -429,7 +507,7 @@ export async function rebuildJoint(ctx: Ctx, raceId: number, actor: string) {
     )
     .bind(raceId)
     .all<{ name: string; basketed: number; returned: number; club_id: number }>();
-  const warnings: string[] = [];
+  const warnings: string[] = missing.map((m) => `${m.short_name} has no results for ${m.name} yet, so the joint result leaves them out. Calculate again once they do.`);
   const byName = new Map<string, { basketed: number; returned: number; clubs: Set<number> }>();
   for (const e of entries.results) {
     const t = byName.get(e.name) ?? { basketed: 0, returned: 0, clubs: new Set<number>() };

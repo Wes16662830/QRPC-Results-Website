@@ -115,14 +115,16 @@ function OverviewPage({ o, reload }: { o: Overview; reload: () => void }) {
             {club.source === "manual" ? (
               <ol className="list-decimal space-y-1 pl-5 text-sm">
                 <li>
-                  Add the club's <Link className="underline" to="/admin/members">members with loft coordinates</Link> and the{" "}
-                  <Link className="underline" to="/admin/sites">liberation sites</Link>.
+                  QRPC's races are copied to this club (and the joint club) every time QRPC's races sync from Benzing, with Benzing's date and liberation
+                  time. Extra races: <Link className="underline" to="/admin/races">Races</Link> → New race.
                 </li>
                 <li>
-                  <Link className="underline" to="/admin/races">Races</Link> → New race: date, site, liberation time and night hours.
+                  Results: a <strong>Pidexx export</strong> as it comes out of Pidexx (plus birds basketed), or the site's template. The template also
+                  needs <Link className="underline" to="/admin/members">members' lofts</Link> and the race's{" "}
+                  <Link className="underline" to="/admin/sites">liberation site</Link>.
                 </li>
-                <li>On the race page, download the template, fill it in, upload it, check the preview and import. Or the club secretary sends it from /submit and you import it from here.</li>
-                <li>Review the drafts and publish.</li>
+                <li>Upload it on the race page, or the club secretary sends it from /submit and it waits here. Check the preview and import.</li>
+                <li>Review the drafts and publish. Then calculate and publish the joint race.</li>
               </ol>
             ) : (
               <ol className="list-decimal space-y-1 pl-5 text-sm">

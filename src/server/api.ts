@@ -289,8 +289,8 @@ async function adminRoutes(
       await dismissSubmission(ctx, id, actor);
       return json({ ok: true });
     }
-    const b = await body<{ raceId?: number }>(request);
-    return json(await importSubmission(ctx, id, b.raceId, actor));
+    const b = await body<{ raceId?: number; sheet?: unknown }>(request);
+    return json(await importSubmission(ctx, id, b.raceId, actor, b.sheet));
   }
   k = m(/^\/api\/admin\/clubs\/(\d+)\/upload-code$/);
   if (k && post) {

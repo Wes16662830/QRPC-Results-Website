@@ -127,8 +127,85 @@ export function cellTime(v: CellValue): string {
 }
 
 export interface ParsedSheet {
-  arrivals: { row: number; fancier: string; ring: string; date: string; time: string }[];
+  arrivals: { row: number; fancier: string; ring: string; date: string; time: string; distanceM?: number; speed?: number; lat?: number; lon?: number }[];
   basketing: { row: number; fancier: string; basketed: number }[];
+  /** "pidexx": a Pidexx result export. It has no birds basketed, so those are entered on the site. */
+  format?: "template" | "pidexx";
+}
+
+/** A number that may use a decimal comma ("141,726"). */
+function num(v: CellValue): number | null {
+  if (typeof v === "number") return v;
+  const s = text(v).replace(/\s/g, "").replace(",", ".");
+  if (!s || !/^-?\d+(\.\d+)?$/.test(s)) return null;
+  return Number(s);
+}
+
+/**
+ * Pidexx writes coordinates as DDMMSSs (degrees, minutes, seconds and tenths: -3153599 = 31°53'59.9" S).
+ * Plain decimal degrees are accepted too.
+ */
+export function pidexxCoord(v: CellValue): number | null {
+  const n = num(v);
+  if (n === null) return null;
+  if (Math.abs(n) <= 180) return n;
+  const a = Math.abs(n);
+  const deg = Math.floor(a / 100000);
+  const min = Math.floor(a / 1000) % 100;
+  const sec = (a % 1000) / 10;
+  if (min >= 60 || sec >= 60) return null;
+  return Math.sign(n) * Math.round((deg + min / 60 + sec / 3600) * 1e7) / 1e7;
+}
+
+/** Reads a Pidexx result export: one row per clocked bird, with Pidexx's distance and speed. */
+function readPidexx(ws: Worksheet): ParsedSheet {
+  const head: Record<string, number> = {};
+  ws.getRow(1).eachCell((cell, col) => {
+    head[text(cell.value).trim().toLowerCase()] = col;
+  });
+  const col = (...names: string[]) => names.map((n) => head[n]).find((c) => c !== undefined);
+  const c = {
+    arrival: col("arrival time"), clocking: col("clocking"), name: col("name for clock"), first: col("first name"), last: col("last name"),
+    cc: col("cc"), yy: col("yy"), club: col("clcd"), number: col("number"), distance: col("distance"), speed: col("speed"), lat: col("latitude"), lon: col("longitude"),
+  };
+  if (!c.arrival && !c.clocking) throw new Error("This Pidexx file has no Arrival Time column.");
+  if (!c.distance) throw new Error("This Pidexx file has no Distance column.");
+  const arrivals: ParsedSheet["arrivals"] = [];
+  ws.eachRow((row, n) => {
+    if (n === 1) return;
+    const v = (k: number | undefined) => (k ? row.getCell(k).value : null);
+    const name = text(v(c.name)) || `${text(v(c.first))} ${text(v(c.last))}`.trim();
+    const ring = [text(v(c.cc)), text(v(c.yy)), text(v(c.club)), text(v(c.number))].filter(Boolean).join("-");
+    // "2025.05.31 09:52:56,0", or the Clocking number 202505310952560.
+    let date = "";
+    let time = "";
+    const at = v(c.arrival);
+    const m = /(\d{4})[./-](\d{2})[./-](\d{2})[ T]+(\d{1,2}):(\d{2}):(\d{2})/.exec(at instanceof Date ? at.toISOString() : text(at));
+    const k = /^(\d{4})(\d{2})(\d{2})(\d{2})(\d{2})(\d{2})\d?$/.exec(text(v(c.clocking)));
+    if (m) [date, time] = [`${m[1]}-${m[2]}-${m[3]}`, `${m[4]!.padStart(2, "0")}:${m[5]}:${m[6]}`];
+    else if (k) [date, time] = [`${k[1]}-${k[2]}-${k[3]}`, `${k[4]}:${k[5]}:${k[6]}`];
+    if (!name && !ring && !time) return;
+    const km = num(v(c.distance));
+    const speed = num(v(c.speed));
+    const lat = pidexxCoord(v(c.lat));
+    const lon = pidexxCoord(v(c.lon));
+    arrivals.push({
+      row: n, fancier: name, ring, date, time,
+      ...(km !== null ? { distanceM: Math.round(km * 1000) } : {}),
+      ...(speed !== null ? { speed } : {}),
+      ...(lat !== null && lon !== null ? { lat, lon } : {}),
+    });
+  });
+  return { arrivals, basketing: [], format: "pidexx" };
+}
+
+/** True for a sheet whose header row looks like a Pidexx result export. */
+function isPidexx(ws: Worksheet): boolean {
+  const h: string[] = [];
+  ws.getRow(1).eachCell((cell) => {
+    h.push(text(cell.value).trim().toLowerCase());
+  });
+  return (h.includes("arrival time") || h.includes("clocking")) && h.includes("distance") && (h.includes("name for clock") || h.includes("clcd"));
 }
 
 function columns(ws: Worksheet, wanted: Record<string, RegExp>): Record<string, number> {
@@ -151,10 +228,12 @@ export async function readSheet(file: File, raceDate: string): Promise<ParsedShe
   } catch {
     throw new Error("That file can't be read as an Excel workbook (.xlsx). Save it as .xlsx and try again.");
   }
+  const pidexx = wb.worksheets.find((w) => w.rowCount > 0 && isPidexx(w));
+  if (pidexx) return readPidexx(pidexx);
   const find = (name: string) => wb.worksheets.find((w) => w.name.trim().toLowerCase() === name.toLowerCase());
   const arr = find(ARRIVALS);
   const bas = find(BASKETING);
-  if (!arr || !bas) throw new Error(`The workbook needs sheets named "${ARRIVALS}" and "${BASKETING}". Download the template for this race.`);
+  if (!arr || !bas) throw new Error(`The workbook needs sheets named "${ARRIVALS}" and "${BASKETING}" (download the template for this race), or must be a Pidexx result export.`);
 
   const a = columns(arr, { fancier: /fancier|member|name/, ring: /ring/, date: /date/, time: /time/ });
   const arrivals: ParsedSheet["arrivals"] = [];
@@ -176,5 +255,5 @@ export async function readSheet(file: File, raceDate: string): Promise<ParsedShe
     if (!fancier || raw === "" || raw === "0") return; // didn't send birds
     basketing.push({ row: n, fancier, basketed: Number(raw) });
   });
-  return { arrivals, basketing };
+  return { arrivals, basketing, format: "template" };
 }

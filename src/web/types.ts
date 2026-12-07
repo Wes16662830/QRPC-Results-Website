@@ -20,6 +20,8 @@ export interface RaceSummary {
   locationId: number | null;
   nightStart: string | null;
   nightEnd: string | null;
+  /** Copy of a QRPC (Benzing) race: name, date and liberation time come from Benzing. */
+  mirrorOf: number | null;
   state: RaceState;
   /** Only on race lists: */
   calculated?: boolean;
