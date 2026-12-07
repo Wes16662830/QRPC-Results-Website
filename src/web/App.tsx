@@ -3,6 +3,7 @@ import { useEffect, useState } from "react";
 import { post, reloadFresh, STALE_EVENT, tidyReloadParam } from "./api";
 import { useApi } from "./hooks";
 import { SeasonSelect } from "./season";
+import { ClubSelect, useClub } from "./club";
 import { Loading } from "./ui";
 import { HomePage } from "./pages/Home";
 import { RacesPage } from "./pages/Races";
@@ -24,15 +25,18 @@ const NAV: [string, string][] = [
 ];
 
 function Header({ admin, member }: { admin: boolean; member: boolean }) {
+  const name = useClub().club?.shortName ?? "QRPC";
   return (
     <header className="no-print bg-brand text-brand-ink">
       <div className="mx-auto flex max-w-5xl items-center justify-between gap-3 px-4 py-3">
         <NavLink to="/" className="flex items-center gap-2 font-bold">
           <img src="/favicon.svg" alt="" className="h-7 w-7" />
-          <span className="hidden whitespace-nowrap min-[480px]:inline">QRPC Results</span>
-          <span className="min-[480px]:hidden">QRPC</span>
+          <span className="hidden whitespace-nowrap min-[480px]:inline">{name} Results</span>
         </NavLink>
-        <SeasonSelect />
+        <div className="flex items-center gap-1.5">
+          <ClubSelect />
+          <SeasonSelect />
+        </div>
         <nav className="hidden gap-1 md:flex">
           {NAV.map(([to, label]) => (
             <NavLink key={to} to={to} end={to === "/"} className={({ isActive }) => `rounded-md px-3 py-1.5 text-sm font-medium ${isActive ? "bg-white/15" : "opacity-85 hover:opacity-100"}`}>

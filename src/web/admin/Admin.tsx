@@ -4,6 +4,8 @@ import { ApiError, get, post } from "../api";
 import { fmtDate, fmtDateTime } from "../format";
 import { useApi } from "../hooks";
 import { useSeason } from "../season";
+import { useClub } from "../club";
+import { ClubsCard, ImportCard, JointSources, LocationsPage, MembersPage, NewJointRace, NewManualRace, RaceSetupForm } from "./Clubs";
 import { ChampionshipPage } from "../pages/Championship";
 import { CompetitionResultView } from "../results";
 import type { AdminRaceDetail, CompetitionInfo, CompetitionResult, RaceSummary } from "../types";
@@ -21,7 +23,7 @@ interface Overview {
 }
 
 /** Runs an admin action, showing progress and the result or error. */
-function useAction() {
+export function useAction() {
   const [busy, setBusy] = useState(false);
   const [msg, setMsg] = useState<{ ok: boolean; text: string } | null>(null);
   async function run(fn: () => Promise<unknown>, okText: string | ((r: unknown) => string)) {
@@ -45,6 +47,7 @@ function useAction() {
 export function AdminApp() {
   const overview = useApi<Overview>("/api/admin/overview");
   const { season: selected } = useSeason();
+  const { club } = useClub();
   if (overview.error) {
     return (
       <>
@@ -61,6 +64,8 @@ export function AdminApp() {
         {[
           ["/admin", "Overview"],
           ["/admin/races", "Races"],
+          ...(club?.source === "manual" ? [["/admin/members", "Members"]] : []),
+          ["/admin/sites", "Liberation sites"],
           ["/admin/standings", "Standings"],
           ["/admin/settings", "Settings"],
           ["/admin/audit", "Audit log"],
@@ -77,6 +82,8 @@ export function AdminApp() {
         <Route index element={<OverviewPage o={overview.data} reload={overview.reload} />} />
         <Route path="races" element={selected ? <AdminRaces season={selected} /> : <Loading />} />
         <Route path="races/:id" element={<AdminRace />} />
+        <Route path="members" element={<MembersPage />} />
+        <Route path="sites" element={<LocationsPage />} />
         <Route path="standings" element={<ChampionshipPage admin />} />
         <Route path="settings" element={selected ? <SettingsPage key={selected} season={selected} passwordSet={overview.data.memberPasswordSet} /> : <Loading />} />
         <Route path="audit" element={<AuditPage />} />
@@ -90,9 +97,10 @@ function OverviewPage({ o, reload }: { o: Overview; reload: () => void }) {
   // Sync defaults to the later of the selected season and this year, so a new season can be fetched.
   const [season, setSeason] = useState(Math.max(selected ?? 0, new Date().getFullYear()));
   const sync = useAction();
+  const { club } = useClub();
   return (
     <>
-      <PageTitle title="Admin" sub={`Signed in as ${o.actor} (Cloudflare Access)`} />
+      <PageTitle title={`Admin · ${club?.shortName ?? ""}`} sub={`Signed in as ${o.actor} (Cloudflare Access). The club picker at the top chooses which club you manage.`} />
       {!o.memberPasswordSet && (
         <div className="mb-4">
           <Notice>
@@ -101,6 +109,31 @@ function OverviewPage({ o, reload }: { o: Overview; reload: () => void }) {
         </div>
       )}
       <div className="grid gap-4 md:grid-cols-2">
+        {club && club.source !== "benzing" ? (
+          <Card title={club.source === "manual" ? "Spreadsheet results" : "Joint results"}>
+            {club.source === "manual" ? (
+              <ol className="list-decimal space-y-1 pl-5 text-sm">
+                <li>
+                  Add the club's <Link className="underline" to="/admin/members">members with loft coordinates</Link> and the{" "}
+                  <Link className="underline" to="/admin/sites">liberation sites</Link>.
+                </li>
+                <li>
+                  <Link className="underline" to="/admin/races">Races</Link> → New race: date, site, liberation time and night hours.
+                </li>
+                <li>On the race page, download the template, fill it in, upload it, check the preview and import.</li>
+                <li>Review the drafts and publish.</li>
+              </ol>
+            ) : (
+              <ol className="list-decimal space-y-1 pl-5 text-sm">
+                <li>Calculate and publish each club's race first.</li>
+                <li>
+                  <Link className="underline" to="/admin/races">Races</Link> → New joint race: pick the race of each club.
+                </li>
+                <li>On the joint race, press Calculate results, review and publish.</li>
+              </ol>
+            )}
+          </Card>
+        ) : (
         <Card title="Benzing">
           <p className="text-sm text-muted">Last race-list sync: {fmtDateTime(o.lastRaceSync)}</p>
           <p className="mb-3 text-sm text-muted">Last live poll: {fmtDateTime(o.lastLivePoll)}</p>
@@ -130,6 +163,7 @@ function OverviewPage({ o, reload }: { o: Overview; reload: () => void }) {
           {sync.view}
           <p className="mt-3 text-xs text-muted">Reads the season's race list from Benzing. Results are only fetched when you press Calculate results on a race.</p>
         </Card>
+        )}
         <Card title={`Drafts waiting to publish (${o.drafts.length})`}>
           {o.drafts.length ? (
             <ul className="space-y-1 text-sm">
@@ -247,8 +281,13 @@ async function publishStep(r: RaceSummary): Promise<StepResult> {
 function AdminRaces({ season }: { season: number }) {
   const { data, error, reload } = useApi<RaceSummary[]>(`/api/admin/races?season=${season}`);
   const { running, runBulk, panel } = useBulk(reload);
+  const { club } = useClub();
+  const source = club?.source ?? "benzing";
 
-  const toCalculate = (data ?? []).filter((r) => r.kind === "race" && !r.calculated && r.state !== "upcoming");
+  // Spreadsheet races are calculated when imported; joint races once linked.
+  const toCalculate = (data ?? []).filter(
+    (r) => r.kind === "race" && !r.calculated && (source === "benzing" ? r.state !== "upcoming" : source === "joint" ? (r.linkedRaceIds?.length ?? 0) > 0 : false),
+  );
   const toPublish = (data ?? []).filter((r) => r.draftWaiting);
 
   const calculateAll = () =>
@@ -280,9 +319,11 @@ function AdminRaces({ season }: { season: number }) {
   return (
     <>
       <PageTitle
-        title={`Races ${season}`}
+        title={`${club?.shortName ?? ""} races ${season}`}
         actions={
           <>
+          {source === "manual" && <NewManualRace onCreated={reload} />}
+          {source === "joint" && <NewJointRace season={season} onCreated={reload} />}
           <button className="btn btn-primary" disabled={running || toCalculate.length === 0} onClick={calculateAll} title="Import and calculate every race that has no results yet">
             Calculate all{toCalculate.length ? ` (${toCalculate.length})` : ""}
           </button>
@@ -299,7 +340,11 @@ function AdminRaces({ season }: { season: number }) {
         }
       />
       {panel}
-      {data.length === 0 && <Notice tone="info">No races yet. Use Sync races on the Overview tab.</Notice>}
+      {data.length === 0 && (
+        <Notice tone="info">
+          {source === "benzing" ? "No races yet. Use Sync races on the Overview tab." : source === "manual" ? "No races yet. Press New race." : "No joint races yet. Press New joint race."}
+        </Notice>
+      )}
       <Card className="mt-2">
         <TableWrap>
           <table className="data">
@@ -309,7 +354,7 @@ function AdminRaces({ season }: { season: number }) {
                 <th>Status</th>
                 <th>Type</th>
                 <th>Championship</th>
-                <th>Live polling</th>
+                {source === "benzing" && <th>Live polling</th>}
               </tr>
             </thead>
             <tbody>
@@ -336,20 +381,20 @@ function AdminRaces({ season }: { season: number }) {
                       {r.kind === "race" ? (r.included ? "Counts" : "Excluded") : "–"}
                     </label>
                   </td>
-                  <td>
+                  {source === "benzing" && <td>
                     <select className="input py-1" value={r.liveMode} onChange={(e) => update(r.id, { liveMode: e.target.value })} aria-label="Live polling">
                       <option value="auto">Auto (race day)</option>
                       <option value="on">On now</option>
                       <option value="off">Off</option>
                     </select>
-                  </td>
+                  </td>}
                 </tr>
               ))}
             </tbody>
           </table>
         </TableWrap>
       </Card>
-      <p className="mt-2 text-xs text-muted">Auto: live polling every 5 minutes from liberation time (06:00 if unknown) for 48 hours, until you press Calculate results.</p>
+      {source === "benzing" && <p className="mt-2 text-xs text-muted">Auto: live polling every 5 minutes from liberation time (06:00 if unknown) for 48 hours, until you press Calculate results.</p>}
     </>
   );
 }
@@ -435,9 +480,19 @@ function AdminRace() {
   const action = useAction();
   const [ack, setAck] = useState(false);
   const [dq, setDq] = useState({ scope: "bird" as "bird" | "fancier", target: "", reason: "" });
+  const { clubs } = useClub();
   if (error) return <ErrorBox error={error} />;
   if (!data) return <Loading />;
   const { race } = data;
+  const raceClub = clubs.find((c) => c.id === race.clubId);
+  const source = raceClub?.source ?? "benzing";
+  const calcLabel = source === "manual" ? "Recompute speeds" : source === "joint" ? "Calculate results" : "Calculate results";
+  const calcTitle =
+    source === "manual"
+      ? "Recalculate distances and speeds from the last imported sheet (after changing a loft or the liberation site)"
+      : source === "joint"
+        ? "Merge the club races' current results into this joint race"
+        : "Import Benzing's full result and create drafts";
   const drafts = data.results.filter((r) => r.draft);
   const warnings = [...new Set(drafts.flatMap((r) => r.draft!.warnings))];
   const act = (fn: () => Promise<unknown>, ok: string | ((r: unknown) => string)) => action.run(async () => {
@@ -459,15 +514,19 @@ function AdminRace() {
           <>
             <button
               className="btn btn-primary"
-              disabled={action.busy}
               onClick={() =>
                 act(() => post<{ changed: boolean; warnings: string[] }>(`/api/admin/races/${race.id}/calculate`), (r) => {
                   const x = r as { changed: boolean; warnings: string[] };
-                  return x.changed ? `Draft created${x.warnings.length ? ` with ${x.warnings.length} note(s)` : ""}. Review it below, then publish.` : "Benzing's result hasn't changed since the last calculation.";
+                  const notes = x.warnings.length ? ` ${x.warnings.join(" ")}` : "";
+                  return x.changed
+                    ? `Draft created. Review it below, then publish.${notes}`
+                    : `${source === "benzing" ? "Benzing's result" : "The result"} hasn't changed since the last calculation.${notes}`;
                 })
               }
+              disabled={action.busy || (source === "manual" && !race.hasImport)}
+              title={calcTitle}
             >
-              {action.busy ? "Working…" : "Calculate results"}
+              {action.busy ? "Working…" : calcLabel}
             </button>
             <button className="btn" disabled={action.busy || !data.sheetFetchedAt} onClick={() => act(() => post(`/api/admin/races/${race.id}/recalculate`), "Recalculated from stored data.")}>
               Recalculate
@@ -479,10 +538,24 @@ function AdminRace() {
         }
       />
       {action.view}
-      <p className="mb-4 text-sm text-muted">
+      {source === "manual" && (
+        <>
+          <Card title={`${raceClub?.shortName ?? ""} race setup`} className="mb-4">
+            <RaceSetupForm key={`${race.name}-${race.date}-${race.locationId}-${race.liberationTime}-${race.nightStart}-${race.nightEnd}-${race.kind}`} race={race} onSaved={reload} />
+            {data.lastImport && (
+              <p className="mt-3 text-xs text-muted">
+                Last sheet: {data.lastImport.filename}, imported {fmtDateTime(data.lastImport.at)} by {data.lastImport.by}.
+              </p>
+            )}
+          </Card>
+          <ImportCard race={race} onImported={reload} />
+        </>
+      )}
+      {source === "joint" && <JointSources race={race} />}
+      {source === "benzing" && <p className="mb-4 text-sm text-muted">
         Benzing result used: {data.resultTypes.find((t) => t.id === data.fullResultId)?.typeName ?? "none with 100 % of arrivals yet"} · last import {fmtDateTime(data.sheetFetchedAt)}
         {data.benzingRecalculated && ` · Benzing recalculated ${data.benzingRecalculated}`}
-      </p>
+      </p>}
 
       {drafts.length > 0 && (
         <Card title="Drafts – not visible to members" className="mb-4 border-accent">
@@ -938,6 +1011,7 @@ function SettingsPage({ season, passwordSet }: { season: number; passwordSet: bo
   }
   const [pw, setPw] = useState("");
   const pwAction = useAction();
+  const { club } = useClub();
   if (!comps.data) return <Loading />;
   return (
     <>
@@ -966,7 +1040,8 @@ function SettingsPage({ season, passwordSet }: { season: number; passwordSet: bo
           <span className="text-sm text-muted">or review the drafts on each race page first.</span>
         </div>
       )}
-      <h2 className="mb-2 text-sm font-semibold uppercase tracking-wide text-muted">Competitions</h2>
+      <ClubsCard />
+      <h2 className="mb-2 text-sm font-semibold uppercase tracking-wide text-muted">Competitions · {club?.name}</h2>
       {comps.data.competitions.map((c) => (
         <CompetitionEditor
           key={`${c.id}-${c.name}-${JSON.stringify(c.params)}-${c.racesCounted}-${c.bestX}-${c.visibility}-${c.raceSelection}-${c.distanceWeighting}`}

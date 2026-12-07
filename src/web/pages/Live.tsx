@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { fmtDateTime } from "../format";
 import { useApi } from "../hooks";
+import { useClub } from "../club";
 import { CompetitionResultView, FullResult } from "../results";
 import type { LiveData } from "../types";
 import { Card, ErrorBox, Loading, Notice, PageTitle, Tabs } from "../ui";
@@ -9,6 +10,19 @@ export function LivePage() {
   // The server polls Benzing every 5 minutes during a race; the page re-reads our API every minute.
   const { data, error } = useApi<LiveData>("/api/live", 60_000);
   const [tab, setTab] = useState<string | null>(null);
+  const { club } = useClub();
+  if (club && club.source !== "benzing") {
+    return (
+      <>
+        <PageTitle title="Live race" />
+        <Notice tone="info">
+          {club.source === "manual"
+            ? `${club.name} times birds by hand, so there is no live board: results appear once the race sheet is entered and checked.`
+            : "Joint results are built from each club's checked results after the race, so there is no live board. Switch to QRPC at the top to follow a race live."}
+        </Notice>
+      </>
+    );
+  }
   if (error) return <ErrorBox error={error} />;
   if (!data) return <Loading />;
   if (data.races.length === 0) {

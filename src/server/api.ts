@@ -12,7 +12,11 @@ import {
 } from "./queries";
 import { SYSTEMS } from "../core/scoring/systems";
 import {
-  addOverride, audit, calculateResults, createCompetition, publish, recalculateRace, recalculateSeason,
+  clubInfo, createClub, createJointRace, createManualRace, deleteRace, importManual, listClubs, listLocations, listMembers, previewImport, saveLocation, saveMember, updateClub,
+  updateManualRace,
+} from "./clubs";
+import {
+  addOverride, audit, getClub, calculateResults, createCompetition, publish, recalculateRace, recalculateSeason,
   revokeOverride, setCompetitionRace, setCompetitionRaceParams, syncRaces, updateCompetition, updateRace, UserError, type Ctx,
 } from "./services";
 
@@ -80,9 +84,11 @@ async function handleApiInner(request: Request, env: Env, deps: ApiDeps = {}): P
   const url = new URL(request.url);
   const path = url.pathname.replace(/\/+$/, "");
   const db = env.DB;
-  const ctx: Ctx = { db, benzing: deps.benzing ?? new BenzingClient(), now: deps.now ?? (() => new Date()) };
+  // ?org= picks the club (QRPC, a spreadsheet club or the joint club). Default: QRPC.
+  const clubId = Number(url.searchParams.get("org")) || 1;
+  const ctx: Ctx = { db, clubId, benzing: deps.benzing ?? new BenzingClient(), now: deps.now ?? (() => new Date()) };
   const m = (re: RegExp) => re.exec(path);
-  const seasonParam = async () => Number(url.searchParams.get("season")) || (await defaultSeason(db, now));
+  const seasonParam = async () => Number(url.searchParams.get("season")) || (await defaultSeason(db, clubId, now));
 
   try {
     checkCsrf(request);
@@ -115,8 +121,10 @@ async function handleApiInner(request: Request, env: Env, deps: ApiDeps = {}): P
     }
 
     // Season list (years only): needed by the season selector for members and admins alike.
+    if (path === "/api/clubs") return json((await listClubs(db)).map(clubInfo));
     if (path === "/api/seasons") {
-      const list = await seasons(db);
+      await getClub(db, clubId);
+      const list = await seasons(db, clubId);
       return json({ seasons: list, current: list[0] ?? now.getUTCFullYear() });
     }
 
@@ -129,23 +137,23 @@ async function handleApiInner(request: Request, env: Env, deps: ApiDeps = {}): P
     if (!member) return json({ error: "Please sign in." }, 401);
     if (request.method !== "GET") return json({ error: "Not found" }, 404);
 
-    if (path === "/api/home") return json(await home(db, now, Number(url.searchParams.get("season")) || undefined));
-    if (path === "/api/races") return json(await listRaces(db, await seasonParam(), now));
-    if (path === "/api/live") return json(await live(db, now));
+    if (path === "/api/home") return json(await home(db, clubId, now, Number(url.searchParams.get("season")) || undefined));
+    if (path === "/api/races") return json(await listRaces(db, clubId, await seasonParam(), now));
+    if (path === "/api/live") return json(await live(db, clubId, now));
     const compParam = url.searchParams.get("competition");
-    if (path === "/api/competitions") return json(await listCompetitions(db));
+    if (path === "/api/competitions") return json(await listCompetitions(db, clubId));
     if (path === "/api/leaderboard") {
       return json(
-        await leaderboard(db, await seasonParam(), {
+        await leaderboard(db, clubId, await seasonParam(), {
           raceId: Number(url.searchParams.get("race")) || undefined,
           club: url.searchParams.get("club"),
           bird: url.searchParams.get("bird"),
         }),
       );
     }
-    if (path === "/api/championship") return json(await championship(db, compParam, await seasonParam()));
+    if (path === "/api/championship") return json(await championship(db, clubId, compParam, await seasonParam()));
     if (path === "/api/championship/export.csv" || path === "/api/championship/whatsapp") {
-      const c = await championship(db, compParam, await seasonParam());
+      const c = await championship(db, clubId, compParam, await seasonParam());
       const bird = c.competition.entity === "bird";
       const label = (s: (typeof c.standings)[number]) => ("ring" in s && s.ring ? `${s.ring} (${s.fancierName})` : s.fancierName);
       if (path.endsWith("whatsapp")) {
@@ -253,8 +261,52 @@ async function adminRoutes(
   const db = ctx.db;
   const post = request.method === "POST";
 
-  if (path === "/api/admin/overview") return json({ ...(await adminOverview(db, now)), actor });
-  if (path === "/api/admin/races") return json(await listRaces(db, await seasonParam(), now));
+  const clubId = ctx.clubId;
+  if (path === "/api/admin/overview") return json({ ...(await adminOverview(db, clubId, now)), club: clubInfo(await getClub(db, clubId)), actor });
+  if (path === "/api/admin/races") {
+    if (post) return json(await createManualRace(ctx, await body(request), actor));
+    return json(await listRaces(db, clubId, await seasonParam(), now));
+  }
+  if (path === "/api/admin/clubs") {
+    if (post) return json(await createClub(ctx, await body(request), actor));
+    return json((await listClubs(db)).map(clubInfo));
+  }
+  let k = m(/^\/api\/admin\/clubs\/(\d+)$/);
+  if (k && post) {
+    await updateClub(ctx, Number(k[1]), await body(request), actor);
+    return json({ ok: true });
+  }
+  if (path === "/api/admin/members") {
+    if (post) return json(await saveMember(ctx, await body(request), actor));
+    return json(await listMembers(db, clubId));
+  }
+  if (path === "/api/admin/locations") {
+    if (post) return json(await saveLocation(ctx, await body(request), actor));
+    return json(await listLocations(db));
+  }
+  if (path === "/api/admin/joint-races" && post) return json(await createJointRace(ctx, await body(request), actor));
+  if (path === "/api/admin/all-races") {
+    // Races of every club in a season, for linking joint races.
+    const season = Number(url.searchParams.get("season")) || now.getUTCFullYear();
+    const rows = await db
+      .prepare(
+        `SELECT r.id, r.name, r.race_date, r.liberation_time_local, r.kind, r.club_id, c.short_name,
+           EXISTS (SELECT 1 FROM snapshot s WHERE s.race_id = r.id AND s.source = 'sheet') AS has_sheet
+         FROM race r JOIN club c ON c.id = r.club_id WHERE r.season = ? AND c.source != 'joint' ORDER BY r.race_date DESC, c.display_order`,
+      )
+      .bind(season)
+      .all<{ id: number; name: string; race_date: string; liberation_time_local: string | null; kind: string; club_id: number; short_name: string; has_sheet: number }>();
+    return json(rows.results.map((r) => ({ id: r.id, name: r.name, date: r.race_date, liberationTime: r.liberation_time_local, kind: r.kind, clubId: r.club_id, club: r.short_name, calculated: r.has_sheet === 1 })));
+  }
+  k = m(/^\/api\/admin\/races\/(\d+)\/(import|preview|edit|delete)$/);
+  if (k && post) {
+    const raceId = Number(k[1]);
+    if (k[2] === "preview") return json(await previewImport(ctx, raceId, await body(request)));
+    if (k[2] === "import") return json(await importManual(ctx, raceId, actor, await body(request)));
+    if (k[2] === "edit") return json(await updateManualRace(ctx, raceId, await body(request), actor));
+    await deleteRace(ctx, raceId, actor);
+    return json({ ok: true });
+  }
   if (path === "/api/admin/sync-races" && post) {
     const { season } = await body<{ season?: number }>(request);
     return json(await syncRaces(ctx, Number(season) || (await seasonParam()), actor));
@@ -268,7 +320,7 @@ async function adminRoutes(
       const b = await body<{ name: string; system: string; params?: unknown; racesCounted?: "all" | "best"; bestX?: number | null; visibility?: "members" | "admin"; raceSelection?: "all" | "picked"; distanceWeighting?: boolean; season?: number }>(request);
       return json(await createCompetition(ctx, b, actor, Number(b.season) || (await seasonParam())));
     }
-    const comps = await listCompetitions(db, { activeOnly: false });
+    const comps = await listCompetitions(db, clubId, { activeOnly: false });
     const exclusions = await db.prepare("SELECT competition_id, race_id FROM competition_exclusion").all<{ competition_id: number; race_id: number }>();
     const inclusions = await db.prepare("SELECT competition_id, race_id FROM competition_inclusion").all<{ competition_id: number; race_id: number }>();
     const of = (rows: { competition_id: number; race_id: number }[], id: number) => rows.filter((e) => e.competition_id === id).map((e) => e.race_id);
@@ -286,7 +338,7 @@ async function adminRoutes(
   c = m(/^\/api\/admin\/competitions\/(\d+)\/races\/(\d+)\/params$/);
   if (c && post) return json(await setCompetitionRaceParams(ctx, Number(c[1]), Number(c[2]), await body(request), actor));
   if (path === "/api/admin/championship") {
-    return json(await championship(db, url.searchParams.get("competition"), await seasonParam(), { admin: true }));
+    return json(await championship(db, clubId, url.searchParams.get("competition"), await seasonParam(), { admin: true }));
   }
   c = m(/^\/api\/admin\/competitions\/(\d+)\/races\/(\d+)$/);
   if (c && post) {

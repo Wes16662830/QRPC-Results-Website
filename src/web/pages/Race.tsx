@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { useSeason } from "../season";
+import { useClub } from "../club";
 import { useParams } from "react-router";
 import { fmtArrival, fmtDate, fmtDateTime, fmtKm, fmtSpeed } from "../format";
 import { useApi } from "../hooks";
@@ -15,11 +16,16 @@ export function RacePage() {
   const { data, error } = useApi<RaceDetail>(`/api/races/${id}`);
   const [tab, setTab] = useState<Tab | null>(null);
   const { season, setSeason } = useSeason();
-  // A race belongs to one season: opening it (e.g. from a shared link) switches the selector to that season.
+  const { org, setOrg } = useClub();
+  // A race belongs to one club and season: opening it (e.g. from a shared link) switches the selectors to them.
   const raceSeason = data?.race.season;
+  const raceClub = data?.race.clubId;
   useEffect(() => {
-    if (raceSeason && season && raceSeason !== season) setSeason(raceSeason);
-  }, [raceSeason]); // eslint-disable-line react-hooks/exhaustive-deps
+    if (raceClub && raceClub !== org) setOrg(raceClub);
+  }, [raceClub]); // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => {
+    if (raceSeason && season && raceSeason !== season && raceClub === org) setSeason(raceSeason);
+  }, [raceSeason, season === null, org]); // eslint-disable-line react-hooks/exhaustive-deps
   if (error) return <ErrorBox error={error} />;
   if (!data) return <Loading />;
   const { race } = data;
@@ -129,7 +135,7 @@ export function RacePage() {
                   </dd>
                 </>
               )}
-              <dt className="text-muted">Data from Benzing</dt>
+              <dt className="text-muted">Results updated</dt>
               <dd>{fmtDateTime(data.sheetFetchedAt)}</dd>
             </dl>
           </Card>

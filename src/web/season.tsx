@@ -1,5 +1,6 @@
 import { createContext, useContext, useEffect, useState, type ReactNode } from "react";
 import { get } from "./api";
+import { useClub } from "./club";
 
 interface SeasonState {
   /** The selected season, or null while loading. */
@@ -18,8 +19,10 @@ const KEY = "qrpc.season";
 export function SeasonProvider({ children }: { children: ReactNode }) {
   const [seasons, setSeasons] = useState<number[]>([]);
   const [season, setSeasonState] = useState<number | null>(null);
+  const { org } = useClub();
 
   useEffect(() => {
+    // The previous club's season stays selected until this club's seasons arrive (no flash of "Loading").
     get<{ seasons: number[]; current: number }>("/api/seasons")
       .then((r) => {
         const list = r.seasons.length ? r.seasons : [r.current];
@@ -37,7 +40,7 @@ export function SeasonProvider({ children }: { children: ReactNode }) {
         setSeasons([y]);
         setSeasonState(y);
       });
-  }, []);
+  }, [org]);
 
   const setSeason = (s: number) => {
     setSeasonState(s);

@@ -18,7 +18,7 @@ const NOW = new Date("2026-11-18T08:00:00Z");
 function setup(routes: Record<string, string | number> = {}, now = NOW) {
   const db = testDb();
   const fake = fakeBenzing(routes);
-  const ctx: Ctx = { db, benzing: fake.client, now: () => now };
+  const ctx: Ctx = { db, clubId: 1, benzing: fake.client, now: () => now };
   return { db, fake, ctx };
 }
 
@@ -80,7 +80,7 @@ describe("calculate → draft → publish (Mooi River acceptance, end to end)", 
     expect(five(after)!.fanciers[0]).toMatchObject({ rank: 1, fancierName: "Glenn Mcewan", score: 122 });
     expect(after.firstBird).toMatchObject({ fancierName: "Wesley Phillips", speed: 1279.742 });
 
-    const champ = await championship(db, null, 2026);
+    const champ = await championship(db, 1, null, 2026);
     expect(champ.standings.map((s) => [s.rank, s.fancierName, s.total])).toEqual([
       [1, "Glenn Mcewan", 122], [2, "Wesley Phillips", 115], [3, "Larry Elliott", 109], [4, "Scott King", 104],
       [5, "Theuns Van Schalkwyk", 47], [6, "Albert Venter", 16], [7, "Willie du Plessis", 15],
@@ -200,16 +200,16 @@ describe("competitions (multiple result systems)", () => {
     await publish(ctx, raceId, ADMIN, false);
     const member = await raceDetail(db, raceId, NOW);
     expect(member.results.every((r) => r.published !== null && r.draft === null)).toBe(true);
-    expect((await championship(db, "3-bird", 2026)).standings[0]!.total).toBe(three.fanciers[0]!.score);
-    expect((await championship(db, "five-bird", 2026)).standings[0]!.total).toBe(122);
+    expect((await championship(db, 1, "3-bird", 2026)).standings[0]!.total).toBe(three.fanciers[0]!.score);
+    expect((await championship(db, 1, "five-bird", 2026)).standings[0]!.total).toBe(122);
 
     // Leave Mooi River out of the 3-bird competition only.
-    const comp3 = (await championship(db, "3-bird", 2026)).competition.id;
+    const comp3 = (await championship(db, 1, "3-bird", 2026)).competition.id;
     await setCompetitionRace(ctx, comp3, raceId, false, ADMIN);
-    expect((await championship(db, "3-bird", 2026)).standings).toEqual([]);
-    expect((await championship(db, "five-bird", 2026)).standings).toHaveLength(7);
+    expect((await championship(db, 1, "3-bird", 2026)).standings).toEqual([]);
+    expect((await championship(db, 1, "five-bird", 2026)).standings).toHaveLength(7);
     await setCompetitionRace(ctx, comp3, raceId, true, ADMIN);
-    expect((await championship(db, "3-bird", 2026)).standings).toHaveLength(7);
+    expect((await championship(db, 1, "3-bird", 2026)).standings).toHaveLength(7);
 
     // Deactivated competitions disappear for members.
     await updateCompetition(ctx, comp3, { active: false }, ADMIN, 2026);
@@ -240,9 +240,9 @@ describe("competitions (multiple result systems)", () => {
     // Members never see it…
     const member = await raceDetail(db, raceId, NOW);
     expect(member.results.map((r) => r.competition.slug)).toEqual(["five-bird", "best-bird", "wins", "top-25"]);
-    await expect(championship(db, "weighted", 2026)).rejects.toThrow(/not found/);
+    await expect(championship(db, 1, "weighted", 2026)).rejects.toThrow(/not found/);
     // …admins do.
-    const champ = await championship(db, "weighted", 2026, { admin: true });
+    const champ = await championship(db, 1, "weighted", 2026, { admin: true });
     expect(champ.standings.slice(0, 2).map((s) => [s.fancierName, s.total])).toEqual([["Glenn Mcewan", 73.51], ["Scott King", 73.28]]);
 
     // Showing it to members is one switch.
@@ -357,7 +357,7 @@ describe("competitions (multiple result systems)", () => {
     await recalculateRace(ctx, mooi, ADMIN); // pick up Matatiele 1 as the first-race base
     for (const id of [mat1, mooi]) await publish(ctx, id, ADMIN, true);
 
-    const lb = await leaderboard(db, 2026);
+    const lb = await leaderboard(db, 1, 2026);
     expect(lb.weeks.map((w) => [w.week, w.name])).toEqual([[1, "MATATIELE 1"], [2, "MooiRiver"]]);
     expect(lb.week).toMatchObject({ number: 2, of: 9, race: { name: "MooiRiver", basketed: 372, returned: 265 } });
     expect(lb.week!.podium[0]).toMatchObject({ fancierName: "Glenn Mcewan", score: 142 });
@@ -374,14 +374,14 @@ describe("competitions (multiple result systems)", () => {
     expect(lb.bird!.standings).toHaveLength(10);
 
     // Week 1: no previous week, so no movement yet.
-    const w1 = await leaderboard(db, 2026, { raceId: mat1 });
+    const w1 = await leaderboard(db, 1, 2026, { raceId: mat1 });
     expect(w1.week!.number).toBe(1);
     expect(w1.club!.racesCounted).toBe(1);
     expect(w1.club!.standings.every((x) => x.movement === null)).toBe(true);
-    await expect(leaderboard(db, 2026, { raceId: 999 })).rejects.toThrow(/no published result/);
+    await expect(leaderboard(db, 1, 2026, { raceId: 999 })).rejects.toThrow(/no published result/);
 
     // Home page "season so far" stats over the same two published races.
-    const st = (await seasonStats(db, 2026))!;
+    const st = (await seasonStats(db, 1, 2026))!;
     expect(st).toMatchObject({ racesFlown: 2, basketed: 408 + 372, home: 322 + 265, returnPct: 75.3 });
     // Different birds: a ring home in both races counts once.
     const m1Rings = new Set(parseResultPage(readFileSync(new URL("../fixtures/benzing/r-6429-t-17076-matatiele-1.html", import.meta.url), "utf8")).arrivals.map((a) => a.ring));
@@ -404,8 +404,8 @@ describe("competitions (multiple result systems)", () => {
     expect(st.returnRate.every((r) => r.basketed >= 10)).toBe(true);
     expect(st.bestBird!.top).toHaveLength(3);
     expect(st.bestBird!.top[0]!.ring).toMatch(/^ZA-/);
-    expect(await seasonStats(db, 2027)).toBeNull();
-    expect((await leaderboard(db, 2027)).week).toBeNull();
+    expect(await seasonStats(db, 1, 2027)).toBeNull();
+    expect((await leaderboard(db, 1, 2027)).week).toBeNull();
   });
 
   it("distance weighting: race points × race km ÷ the first race km", async () => {
@@ -453,38 +453,38 @@ describe("competitions (multiple result systems)", () => {
     await calculateResults(ctx, raceId, ADMIN);
     await publish(ctx, raceId, ADMIN, false);
 
-    const best = await championship(db, "best-bird", 2026);
+    const best = await championship(db, 1, "best-bird", 2026);
     expect(best.competition).toMatchObject({ entity: "bird", unit: "Points" });
     // Only Mooi River has results here, so it is the base race: 265 birds home, 1st = 265 … 265th = 1.
     expect(best.standings[0]).toMatchObject({ rank: 1, ring: "ZA-2025-BORD-3404", fancierName: "Wesley Phillips", total: 265, racesScored: 1 });
     expect(best.standings).toHaveLength(265);
 
-    const w = await championship(db, "wins", 2026);
+    const w = await championship(db, 1, "wins", 2026);
     expect(w.standings[0]).toMatchObject({ fancierName: "Wesley Phillips", total: 1 });
     expect(w.standings.filter((x) => x.total === 0)).toHaveLength(6);
 
-    const top = await championship(db, "top-25", 2026);
+    const top = await championship(db, 1, "top-25", 2026);
     expect(top.competition.seasonMode).toBe("ratio");
     expect(top.standings[0]).toMatchObject({ fancierName: "Scott King", total: 36.14, points: 30, basketed: 83 });
 
     // Distance bands only use races the admin picks.
-    const short = await championship(db, "best-short-bird", 2026);
+    const short = await championship(db, 1, "best-short-bird", 2026);
     expect(short.standings).toEqual([]);
     expect((await raceDetail(db, raceId, NOW)).results.map((r) => r.competition.slug)).not.toContain("best-short-bird");
     const shortId = short.competition.id;
     const picked = await setCompetitionRace(ctx, shortId, raceId, true, ADMIN);
     expect(picked.changed).toBe(true);
     await publish(ctx, raceId, ADMIN, false);
-    expect((await championship(db, "best-short-bird", 2026)).standings[0]).toMatchObject({ ring: "ZA-2025-BORD-3404", total: 265 });
+    expect((await championship(db, 1, "best-short-bird", 2026)).standings[0]).toMatchObject({ ring: "ZA-2025-BORD-3404", total: 265 });
     expect((await raceDetail(db, raceId, NOW)).results.map((r) => r.competition.slug)).toContain("best-short-bird");
     await setCompetitionRace(ctx, shortId, raceId, false, ADMIN);
-    expect((await championship(db, "best-short-bird", 2026)).standings).toEqual([]);
+    expect((await championship(db, 1, "best-short-bird", 2026)).standings).toEqual([]);
 
     // Bird and ratio settings are editable like any other competition.
     expect(await updateCompetition(ctx, top.competition.id, { params: { percent: 50 } }, ADMIN, 2026)).toEqual({ recalculate: true });
     await recalculateRace(ctx, raceId, ADMIN, top.competition.id);
     await publish(ctx, raceId, ADMIN, false);
-    expect((await championship(db, "top-25", 2026)).standings[0]!.total).toBeGreaterThan(36.14);
+    expect((await championship(db, 1, "top-25", 2026)).standings[0]!.total).toBeGreaterThan(36.14);
     await expect(updateCompetition(ctx, top.competition.id, { raceSelection: "x" as never }, ADMIN, 2026)).rejects.toThrow(/Race selection/);
   });
 
@@ -537,7 +537,7 @@ describe("live polling (every 5 minutes, only for an active race)", () => {
     expect(fake.calls).toHaveLength(3);
     await pollLive(ctx);
     expect((await db.prepare("SELECT COUNT(*) AS n FROM snapshot WHERE source = 'live'").first<{ n: number }>())!.n).toBe(1);
-    const board = await live(db, raceDay);
+    const board = await live(db, 1, raceDay);
     expect(board.races).toHaveLength(1);
     expect(board.races[0]!.provisional[0]!.result.fanciers.map((f) => f.score)).toEqual([122, 115, 109, 104, 47, 16, 15]);
     expect(board.races[0]!.provisional[0]!.result.fanciers[0]!.fancierName).toBe("Glenn Mcewan");

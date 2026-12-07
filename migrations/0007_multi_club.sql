@@ -1,0 +1,13 @@
+ALTER TABLE club ADD COLUMN source TEXT NOT NULL DEFAULT 'benzing';
+ALTER TABLE club ADD COLUMN display_order INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE fancier ADD COLUMN loft_lat REAL;
+ALTER TABLE fancier ADD COLUMN loft_lon REAL;
+ALTER TABLE fancier ADD COLUMN active INTEGER NOT NULL DEFAULT 1;
+CREATE TABLE location (id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE, lat REAL NOT NULL, lon REAL NOT NULL);
+ALTER TABLE race ADD COLUMN location_id INTEGER REFERENCES location(id);
+ALTER TABLE race ADD COLUMN night_start TEXT;
+ALTER TABLE race ADD COLUMN night_end TEXT;
+CREATE TABLE manual_import (id INTEGER PRIMARY KEY, race_id INTEGER NOT NULL REFERENCES race(id), filename TEXT NOT NULL, arrivals_json TEXT NOT NULL, basketing_json TEXT NOT NULL, created_at TEXT NOT NULL, actor TEXT NOT NULL);
+CREATE INDEX manual_import_race ON manual_import (race_id, id);
+CREATE TABLE joint_link (joint_race_id INTEGER NOT NULL REFERENCES race(id), source_race_id INTEGER NOT NULL REFERENCES race(id), PRIMARY KEY (joint_race_id, source_race_id));
+CREATE INDEX joint_link_source ON joint_link (source_race_id);

@@ -4,6 +4,7 @@ import { Link, useSearchParams } from "react-router";
 import { fmtDate, fmtPoints, fmtSpeed } from "../format";
 import { useApi } from "../hooks";
 import { useSeason } from "../season";
+import { useClub } from "../club";
 import { ErrorBox, Loading, Notice, PageTitle } from "../ui";
 
 interface Row {
@@ -141,7 +142,7 @@ function Table({ board, bird }: { board: Board; bird: boolean }) {
   );
 }
 
-function Poster({ data }: { data: LeaderboardData }) {
+function Poster({ data, clubName }: { data: LeaderboardData; clubName: string }) {
   const w = data.week!;
   const place = ["1st", "2nd", "3rd"];
   const podiumColour = [C.gold, C.silver, C.bronze];
@@ -160,7 +161,7 @@ function Poster({ data }: { data: LeaderboardData }) {
       <div style={{ display: "flex", alignItems: "center", gap: 12 }}>
         <img src="/favicon.svg" alt="" width={44} height={44} style={{ borderRadius: 10 }} />
         <div>
-          <div style={{ fontSize: 11, letterSpacing: 2, color: C.gold, fontWeight: 800 }}>QUEENSTOWN RACING PIGEON CLUB</div>
+          <div style={{ fontSize: 11, letterSpacing: 2, color: C.gold, fontWeight: 800 }}>{clubName.toUpperCase()}</div>
           <div style={{ fontSize: 26, fontWeight: 900, lineHeight: 1.05, letterSpacing: -0.3 }}>
             Week {w.number} leaderboard <span style={{ color: C.muted, fontWeight: 700 }}>· {data.season}</span>
           </div>
@@ -233,6 +234,9 @@ function FitToWidth({ children, innerRef }: { children: React.ReactNode; innerRe
 
 export function LeaderboardPage() {
   const { season } = useSeason();
+  const { club: selectedClub } = useClub();
+  const clubName = selectedClub?.shortName ?? "QRPC";
+  const fullClubName = selectedClub?.name ?? "Queenstown Racing Pigeon Club";
   const [params, setParams] = useSearchParams();
   const race = params.get("race");
   const { data, error } = useApi<LeaderboardData>(season ? `/api/leaderboard?season=${season}${race ? `&race=${race}` : ""}` : null);
@@ -252,7 +256,7 @@ export function LeaderboardPage() {
     );
   }
   const w = data.week;
-  const filename = `qrpc-${data.season}-week-${w.number}-leaderboard.png`;
+  const filename = `${clubName.toLowerCase()}-${data.season}-week-${w.number}-leaderboard.png`;
 
   async function makeImage(): Promise<Blob> {
     // Export the unscaled poster at 2x for a crisp ~1080 px wide image.
@@ -283,7 +287,7 @@ export function LeaderboardPage() {
     setBusy(true);
     try {
       const file = new File([await makeImage()], filename, { type: "image/png" });
-      const text = `QRPC ${data!.season} – week ${w.number} leaderboard (${w.race.name})`;
+      const text = `${clubName} ${data!.season} – week ${w.number} leaderboard (${w.race.name})`;
       if (navigator.canShare?.({ files: [file] })) {
         await navigator.share({ files: [file], text });
       } else {
@@ -299,7 +303,7 @@ export function LeaderboardPage() {
 
   const club = data.club;
   const waText = [
-    `*QRPC ${data.season} – Week ${w.number} leaderboard*`,
+    `*${clubName} ${data.season} – Week ${w.number} leaderboard*`,
     `${w.race.name} (${fmtDate(w.race.date)})`,
     "",
     club ? `*${club.competition.name}*` : "",
@@ -342,7 +346,7 @@ export function LeaderboardPage() {
       </div>
       {msg && <p className="no-print mb-3 text-sm text-muted">{msg}</p>}
       <FitToWidth innerRef={posterRef}>
-        <Poster data={data} />
+        <Poster data={data} clubName={fullClubName} />
       </FitToWidth>
     </>
   );

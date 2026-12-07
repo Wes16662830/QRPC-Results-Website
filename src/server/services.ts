@@ -8,7 +8,8 @@ import type { Override, RaceCalculation } from "../core/scoring/fiveBird";
 import { applyDistanceFactor, distanceFactor, raceAverageM } from "../core/scoring/distance";
 import { getSystem, MissingRaceSettings, usesBaseRace } from "../core/scoring/systems";
 import { BenzingClient, BenzingError, type ClubRef } from "./benzingClient";
-import { CLUB_ID, type D1Database } from "./env";
+import type { D1Database } from "./env";
+import { importManual, rebuildJoint } from "./clubs";
 
 // ---------- shared types ----------
 
@@ -30,6 +31,10 @@ export interface StoredArrival {
 
 export interface RaceRow {
   id: number;
+  club_id: number;
+  location_id: number | null;
+  night_start: string | null;
+  night_end: string | null;
   benzing_race_id: number;
   season: number;
   race_number: number | null;
@@ -54,6 +59,7 @@ export interface RaceRow {
 
 export interface CompetitionRow {
   id: number;
+  club_id: number;
   name: string;
   slug: string;
   system: string;
@@ -104,13 +110,15 @@ export class UserError extends Error {
 
 export interface Ctx {
   db: D1Database;
+  /** The club this request is about (?org=; 1 = QRPC). Race-level actions use the race's own club. */
+  clubId: number;
   benzing: BenzingClient;
   now: () => Date;
 }
 
 // ---------- helpers ----------
 
-const iso = (d: Date) => d.toISOString();
+export const iso = (d: Date) => d.toISOString();
 const SAST_OFFSET_MS = 2 * 60 * 60 * 1000; // Africa/Johannesburg, no daylight saving
 
 /** Local (SAST) date + time → UTC Date. */
@@ -128,9 +136,25 @@ export async function sha256(text: string): Promise<string> {
   return [...new Uint8Array(buf)].map((b) => b.toString(16).padStart(2, "0")).join("");
 }
 
-async function club(db: D1Database): Promise<ClubRef> {
-  const c = await db.prepare("SELECT country, benzing_org_id FROM club WHERE id = ?").bind(CLUB_ID).first<{ country: string; benzing_org_id: number }>();
-  if (!c) throw new Error("Club row missing; run migrations");
+export interface ClubRow {
+  id: number;
+  name: string;
+  short_name: string;
+  source: "benzing" | "manual" | "joint";
+  country: string;
+  benzing_org_id: number;
+  display_order: number;
+}
+
+export async function getClub(db: D1Database, clubId: number): Promise<ClubRow> {
+  const c = await db.prepare("SELECT * FROM club WHERE id = ?").bind(clubId).first<ClubRow>();
+  if (!c) throw new UserError("Club not found", 404);
+  return c;
+}
+
+async function club(db: D1Database, clubId: number): Promise<ClubRef> {
+  const c = await getClub(db, clubId);
+  if (c.source !== "benzing") throw new UserError(`${c.name} does not use Benzing.`);
   return { country: c.country, benzingOrgId: c.benzing_org_id };
 }
 
@@ -151,19 +175,19 @@ export async function raiseAlert(db: D1Database, now: Date, level: "info" | "war
 }
 
 export async function getRace(db: D1Database, raceId: number): Promise<RaceRow> {
-  const r = await db.prepare("SELECT * FROM race WHERE id = ? AND club_id = ?").bind(raceId, CLUB_ID).first<RaceRow>();
+  const r = await db.prepare("SELECT * FROM race WHERE id = ?").bind(raceId).first<RaceRow>();
   if (!r) throw new UserError("Race not found", 404);
   return r;
 }
 
-const COMPETITION_SQL = `SELECT c.id, c.name, c.slug, c.system, c.display_order, c.active, c.visibility, c.race_selection,
+const COMPETITION_SQL = `SELECT c.id, c.club_id, c.name, c.slug, c.system, c.display_order, c.active, c.visibility, c.race_selection,
     v.id AS version_id, v.params_json, v.races_counted, v.best_x, v.distance_weighting, v.created_at AS version_created_at, v.actor AS version_actor
   FROM competition c JOIN competition_version v ON v.id = (SELECT MAX(id) FROM competition_version WHERE competition_id = c.id)
   WHERE c.club_id = ?`;
 
-export async function competitions(db: D1Database, opts: { activeOnly?: boolean; membersOnly?: boolean } = {}): Promise<CompetitionRow[]> {
+export async function competitions(db: D1Database, clubId: number, opts: { activeOnly?: boolean; membersOnly?: boolean } = {}): Promise<CompetitionRow[]> {
   const where = `${opts.activeOnly ? " AND c.active = 1" : ""}${opts.membersOnly ? " AND c.visibility = 'members'" : ""}`;
-  const rows = await db.prepare(`${COMPETITION_SQL}${where} ORDER BY c.display_order, c.id`).bind(CLUB_ID).all<CompetitionRow>();
+  const rows = await db.prepare(`${COMPETITION_SQL}${where} ORDER BY c.display_order, c.id`).bind(clubId).all<CompetitionRow>();
   return rows.results;
 }
 
@@ -173,9 +197,12 @@ export async function raceParamsFor(db: D1Database, raceId: number): Promise<Map
   return new Map(rows.results.map((r) => [r.competition_id, JSON.parse(r.params_json) as Record<string, unknown>]));
 }
 
-export async function competition(db: D1Database, idOrSlug: number | string): Promise<CompetitionRow> {
-  const col = typeof idOrSlug === "number" ? "c.id" : "c.slug";
-  const c = await db.prepare(`${COMPETITION_SQL} AND ${col} = ?`).bind(CLUB_ID, idOrSlug).first<CompetitionRow>();
+export async function competition(db: D1Database, idOrSlug: number | string, clubId?: number): Promise<CompetitionRow> {
+  // By id: any club (ids are global). By slug: within the given club.
+  const c =
+    typeof idOrSlug === "number"
+      ? await db.prepare(COMPETITION_SQL.replace("WHERE c.club_id = ?", "WHERE c.id = ?")).bind(idOrSlug).first<CompetitionRow>()
+      : await db.prepare(`${COMPETITION_SQL} AND c.slug = ?`).bind(clubId ?? 1, idOrSlug).first<CompetitionRow>();
   if (!c) throw new UserError("Competition not found", 404);
   return c;
 }
@@ -197,7 +224,7 @@ export async function competitionInclusions(db: D1Database, competitionId: numbe
  * result sheet. For best bird that is the birds home; for 5-bird with a first-race scale it is the number of
  * scoring birds the competition's own rule gives that race (disqualifications applied). Null without results.
  */
-export async function baseBirdsFor(db: D1Database, comp: Pick<CompetitionRow, "id" | "race_selection" | "system" | "params_json">, season: number): Promise<number | null> {
+export async function baseBirdsFor(db: D1Database, comp: Pick<CompetitionRow, "id" | "club_id" | "race_selection" | "system" | "params_json">, season: number): Promise<number | null> {
   const row = await db
     .prepare(
       `SELECT r.id AS race_id, r.basketed_total, s.arrival_count, s.arrivals_json FROM race r
@@ -208,13 +235,13 @@ export async function baseBirdsFor(db: D1Database, comp: Pick<CompetitionRow, "i
                ELSE NOT EXISTS (SELECT 1 FROM competition_exclusion e WHERE e.competition_id = ? AND e.race_id = r.id) END
        ORDER BY r.race_date, r.race_number LIMIT 1`,
     )
-    .bind(CLUB_ID, season, comp.race_selection, comp.id, comp.id)
+    .bind(comp.club_id, season, comp.race_selection, comp.id, comp.id)
     .first<{ race_id: number; basketed_total: number | null; arrival_count: number; arrivals_json: string }>();
   if (!row) return null;
   if (getSystem(comp.system).baseSize !== "scoringBirds") return row.arrival_count;
   const overrides = (await activeOverrides(db, row.race_id)).map(({ scope, target, reason }) => ({ scope, target, reason }));
   // Score the base race on its own scale (no base) to get its number of scoring birds.
-  const calc = scoreArrivals(await fancierIdsByName(db), JSON.parse(row.arrivals_json) as StoredArrival[], comp, overrides, null, row.basketed_total, null);
+  const calc = scoreArrivals(await fancierIdsByName(db, comp.club_id), JSON.parse(row.arrivals_json) as StoredArrival[], comp, overrides, null, row.basketed_total, null);
   return calc.n || null;
 }
 
@@ -224,7 +251,7 @@ export async function baseBirdsFor(db: D1Database, comp: Pick<CompetitionRow, "i
  */
 export async function distanceFor(
   db: D1Database,
-  comp: Pick<CompetitionRow, "id" | "race_selection" | "system" | "distance_weighting">,
+  comp: Pick<CompetitionRow, "id" | "club_id" | "race_selection" | "system" | "distance_weighting">,
   race: Pick<RaceRow, "season" | "min_distance_m" | "max_distance_m">,
 ): Promise<StoredCalcResult["distance"] | null> {
   if (!comp.distance_weighting || !getSystem(comp.system).distanceWeighting) return null;
@@ -238,7 +265,7 @@ export async function distanceFor(
                ELSE NOT EXISTS (SELECT 1 FROM competition_exclusion e WHERE e.competition_id = ? AND e.race_id = r.id) END
        ORDER BY r.race_date, r.race_number LIMIT 1`,
     )
-    .bind(CLUB_ID, race.season, comp.race_selection, comp.id, comp.id)
+    .bind(comp.club_id, race.season, comp.race_selection, comp.id, comp.id)
     .first<{ name: string; min_distance_m: number | null; max_distance_m: number | null }>();
   const raceM = raceAverageM(race.min_distance_m, race.max_distance_m);
   const baseM = base ? raceAverageM(base.min_distance_m, base.max_distance_m) : null;
@@ -260,9 +287,9 @@ export async function competitionUsesRace(db: D1Database, comp: Pick<Competition
  */
 
 /** Statements that insert or refresh races from Benzing. Admin choices (kind, included, live_mode) are kept. */
-async function upsertRaces(db: D1Database, items: { r: BenzingRace; kind: "race" | "training" }[], now: Date) {
+async function upsertRaces(db: D1Database, clubId: number, items: { r: BenzingRace; kind: "race" | "training" }[], now: Date) {
   if (items.length === 0) return;
-  const rows = await db.prepare("SELECT id, benzing_race_id FROM race WHERE club_id = ?").bind(CLUB_ID).all<{ id: number; benzing_race_id: number }>();
+  const rows = await db.prepare("SELECT id, benzing_race_id FROM race WHERE club_id = ?").bind(clubId).all<{ id: number; benzing_race_id: number }>();
   const existing = new Map(rows.results.map((x) => [x.benzing_race_id, x.id]));
   const stmts = items.map(({ r, kind }) => {
     const full = pickFullResult(r.results);
@@ -285,13 +312,13 @@ async function upsertRaces(db: D1Database, items: { r: BenzingRace; kind: "race"
          basketed_total, fanciers_total, benzing_status, full_result_id, results_json, synced_at, club_id, benzing_race_id, kind)
          VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
       )
-      .bind(...fields, CLUB_ID, r.benzingRaceId, kind);
+      .bind(...fields, clubId, r.benzingRaceId, kind);
   });
   await db.batch(stmts);
 }
 
 export async function syncRaces(ctx: Ctx, season: number, actor: string): Promise<{ races: number; trainings: number }> {
-  const c = await club(ctx.db);
+  const c = await club(ctx.db, ctx.clubId);
   const now = ctx.now();
   let races: BenzingRace[];
   let trainings: BenzingRace[];
@@ -302,7 +329,7 @@ export async function syncRaces(ctx: Ctx, season: number, actor: string): Promis
     await raiseAlert(ctx.db, now, "error", "sync-races", `Could not read the ${season} race list from Benzing: ${(e as Error).message}`);
     throw new UserError(`Benzing race list failed: ${(e as Error).message}`, 502);
   }
-  await upsertRaces(ctx.db, [...races.map((r) => ({ r, kind: "race" as const })), ...trainings.map((r) => ({ r, kind: "training" as const }))], now);
+  await upsertRaces(ctx.db, ctx.clubId, [...races.map((r) => ({ r, kind: "race" as const })), ...trainings.map((r) => ({ r, kind: "training" as const }))], now);
   await audit(ctx.db, now, actor, "sync-races", "season", season, { races: races.length, trainings: trainings.length });
   return { races: races.length, trainings: trainings.length };
 }
@@ -310,9 +337,9 @@ export async function syncRaces(ctx: Ctx, season: number, actor: string): Promis
 // ---------- calculate results (admin button) ----------
 
 /** Creates or updates fanciers (matched by Benzing id, then by name). Returns name → our id. Three queries in total. */
-async function upsertFanciers(db: D1Database, people: { name: string; benzingId: number | null }[]): Promise<Map<string, number>> {
+export async function upsertFanciers(db: D1Database, clubId: number, people: { name: string; benzingId: number | null }[]): Promise<Map<string, number>> {
   type Row = { id: number; name: string; benzing_fancier_id: number | null };
-  const load = async () => (await db.prepare("SELECT id, name, benzing_fancier_id FROM fancier WHERE club_id = ?").bind(CLUB_ID).all<Row>()).results;
+  const load = async () => (await db.prepare("SELECT id, name, benzing_fancier_id FROM fancier WHERE club_id = ?").bind(clubId).all<Row>()).results;
   const rows = await load();
   const stmts = [];
   for (const p of people) {
@@ -328,7 +355,7 @@ async function upsertFanciers(db: D1Database, people: { name: string; benzingId:
       }
       continue;
     }
-    stmts.push(db.prepare("INSERT INTO fancier (club_id, name, benzing_fancier_id) VALUES (?, ?, ?)").bind(CLUB_ID, p.name, p.benzingId));
+    stmts.push(db.prepare("INSERT INTO fancier (club_id, name, benzing_fancier_id) VALUES (?, ?, ?)").bind(clubId, p.name, p.benzingId));
   }
   if (stmts.length === 0) return new Map(rows.map((r) => [r.name, r.id]));
   await db.batch(stmts);
@@ -350,7 +377,7 @@ export function crossCheck(sheet: readonly StoredArrival[], live: readonly LiveA
   return out.length > 10 ? [...out.slice(0, 10), `…and ${out.length - 10} more differences.`] : out;
 }
 
-async function latestSnapshot(db: D1Database, raceId: number, source: "sheet" | "live") {
+export async function latestSnapshot(db: D1Database, raceId: number, source: "sheet" | "live") {
   return db
     .prepare("SELECT * FROM snapshot WHERE race_id = ? AND source = ? ORDER BY id DESC LIMIT 1")
     .bind(raceId, source)
@@ -365,8 +392,8 @@ async function activeOverrides(db: D1Database, raceId: number): Promise<(Overrid
   return rows.results;
 }
 
-async function fancierIdsByName(db: D1Database): Promise<Map<string, number>> {
-  const rows = await db.prepare("SELECT id, name FROM fancier WHERE club_id = ?").bind(CLUB_ID).all<{ id: number; name: string }>();
+async function fancierIdsByName(db: D1Database, clubId: number): Promise<Map<string, number>> {
+  const rows = await db.prepare("SELECT id, name FROM fancier WHERE club_id = ?").bind(clubId).all<{ id: number; name: string }>();
   return new Map(rows.results.map((r) => [r.name, r.id]));
 }
 
@@ -402,6 +429,7 @@ export function scoreArrivals(
 
 export async function scoreSnapshot(
   db: D1Database,
+  clubId: number,
   arrivals: readonly StoredArrival[],
   comp: Pick<CompetitionRow, "system" | "params_json">,
   overrides: readonly Override[],
@@ -409,7 +437,7 @@ export async function scoreSnapshot(
   raceBasketed: number | null = null,
   baseBirds: number | null = null,
 ) {
-  return scoreArrivals(await fancierIdsByName(db), arrivals, comp, overrides, raceParams, raceBasketed, baseBirds);
+  return scoreArrivals(await fancierIdsByName(db, clubId), arrivals, comp, overrides, raceParams, raceBasketed, baseBirds);
 }
 
 type DraftResult = { competitionId: number; calcId: number | null; changed: boolean; skipped?: string };
@@ -420,8 +448,8 @@ type DraftResult = { competitionId: number; calcId: number | null; changed: bool
  * written in a single batch, so a race costs about 8 + 1 per changed competition D1 queries
  * (the free plan allows 50 per request).
  */
-async function createDrafts(db: D1Database, race: RaceRow, actor: string, now: Date, warnings: string[], only?: number): Promise<DraftResult[]> {
-  const comps = (await competitions(db, { activeOnly: true })).filter((c) => only === undefined || c.id === only);
+export async function createDrafts(db: D1Database, race: RaceRow, actor: string, now: Date, warnings: string[], only?: number): Promise<DraftResult[]> {
+  const comps = (await competitions(db, race.club_id, { activeOnly: true })).filter((c) => only === undefined || c.id === only);
   if (comps.length === 0) return [];
   const snap = await latestSnapshot(db, race.id, "sheet");
   if (!snap) throw new UserError("No result sheet stored for this race yet. Press Calculate results first.");
@@ -429,7 +457,7 @@ async function createDrafts(db: D1Database, race: RaceRow, actor: string, now: D
   const engineOverrides = overrides.map(({ scope, target, reason }) => ({ scope, target, reason }));
   const arrivals = JSON.parse(snap.arrivals_json) as StoredArrival[];
   const raceParams = await raceParamsFor(db, race.id);
-  const ids = await fancierIdsByName(db);
+  const ids = await fancierIdsByName(db, race.club_id);
   const picks = await db
     .prepare("SELECT competition_id FROM competition_inclusion WHERE race_id = ?")
     .bind(race.id)
@@ -513,13 +541,16 @@ async function createDrafts(db: D1Database, race: RaceRow, actor: string, now: D
 export async function calculateResults(ctx: Ctx, raceId: number, actor: string): Promise<{ drafts: DraftResult[]; changed: boolean; warnings: string[] }> {
   const now = ctx.now();
   let race = await getRace(ctx.db, raceId);
-  const c = await club(ctx.db);
+  const source = (await getClub(ctx.db, race.club_id)).source;
+  if (source === "manual") return importManual(ctx, raceId, actor, null);
+  if (source === "joint") return rebuildJoint(ctx, raceId, actor);
+  const c = await club(ctx.db, race.club_id);
 
   // Refresh the race list first: Benzing may have added the full result since the last sync.
   try {
     const list = await ctx.benzing.raceList(c, race.season, race.kind === "race" ? "races" : "training-races");
     const fresh = list.find((r) => r.benzingRaceId === race.benzing_race_id);
-    if (fresh) await upsertRaces(ctx.db, [{ r: fresh, kind: race.kind }], now);
+    if (fresh) await upsertRaces(ctx.db, race.club_id, [{ r: fresh, kind: race.kind }], now);
     race = await getRace(ctx.db, raceId);
   } catch (e) {
     throw new UserError(`Could not reach Benzing: ${(e as Error).message}`, 502);
@@ -588,7 +619,7 @@ export async function calculateResults(ctx: Ctx, raceId: number, actor: string):
   for (const a of sheetArrivals) returned.set(a.fancierName, (returned.get(a.fancierName) ?? 0) + 1);
   const firstIdByName = new Map<string, number | null>();
   for (const a of sheetArrivals) if (!firstIdByName.get(a.fancierName)) firstIdByName.set(a.fancierName, a.benzingFancierId);
-  const ids = await upsertFanciers(ctx.db, [...basketedSum.keys()].map((name) => ({ name, benzingId: firstIdByName.get(name) ?? null })));
+  const ids = await upsertFanciers(ctx.db, race.club_id, [...basketedSum.keys()].map((name) => ({ name, benzingId: firstIdByName.get(name) ?? null })));
   await ctx.db.batch([
     ctx.db.prepare("DELETE FROM race_entry WHERE race_id = ?").bind(race.id),
     ...[...basketedSum].map(([name, basketed]) =>
@@ -618,7 +649,7 @@ export async function recalculateRace(ctx: Ctx, raceId: number, actor: string, c
 export async function recalculateSeason(ctx: Ctx, season: number, actor: string, competitionId?: number) {
   const races = await ctx.db
     .prepare("SELECT r.id FROM race r WHERE r.club_id = ? AND r.season = ? AND EXISTS (SELECT 1 FROM snapshot s WHERE s.race_id = r.id AND s.source = 'sheet') ORDER BY r.race_date")
-    .bind(CLUB_ID, season)
+    .bind(ctx.clubId, season)
     .all<{ id: number }>();
   const out: { raceId: number; changed: boolean }[] = [];
   for (const r of races.results) out.push({ raceId: r.id, changed: (await recalculateRace(ctx, r.id, actor, competitionId)).changed });
@@ -649,7 +680,8 @@ export async function addOverride(ctx: Ctx, raceId: number, scope: "bird" | "fan
   const arrivals = JSON.parse(snap.arrivals_json) as StoredArrival[];
   if (scope === "bird" && !arrivals.some((a) => a.ring === target)) throw new UserError(`Ring ${target} is not in this race's result.`);
   if (scope === "fancier") {
-    const f = await ctx.db.prepare("SELECT name FROM fancier WHERE id = ? AND club_id = ?").bind(Number(target), CLUB_ID).first<{ name: string }>();
+    const race = await getRace(ctx.db, raceId);
+    const f = await ctx.db.prepare("SELECT name FROM fancier WHERE id = ? AND club_id = ?").bind(Number(target), race.club_id).first<{ name: string }>();
     if (!f || !arrivals.some((a) => a.fancierName === f.name)) throw new UserError("That fancier has no birds in this race.");
   }
   const res = await ctx.db
@@ -783,12 +815,12 @@ export async function createCompetition(
   const bestX = racesCounted === "best" ? input.bestX ?? null : null;
   validCounting(racesCounted, bestX);
   const slug = name.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "") || "competition";
-  const taken = await ctx.db.prepare("SELECT 1 FROM competition WHERE club_id = ? AND slug = ?").bind(CLUB_ID, slug).first();
+  const taken = await ctx.db.prepare("SELECT 1 FROM competition WHERE club_id = ? AND slug = ?").bind(ctx.clubId, slug).first();
   if (taken) throw new UserError("A competition with that name already exists.");
-  const maxOrder = await ctx.db.prepare("SELECT COALESCE(MAX(display_order), 0) AS m FROM competition WHERE club_id = ?").bind(CLUB_ID).first<{ m: number }>();
+  const maxOrder = await ctx.db.prepare("SELECT COALESCE(MAX(display_order), 0) AS m FROM competition WHERE club_id = ?").bind(ctx.clubId).first<{ m: number }>();
   const res = await ctx.db
     .prepare("INSERT INTO competition (club_id, name, slug, system, display_order, active, created_at, visibility, race_selection) VALUES (?, ?, ?, ?, ?, 1, ?, ?, ?)")
-    .bind(CLUB_ID, name, slug, system.id, (maxOrder?.m ?? 0) + 1, iso(now), input.visibility === "admin" ? "admin" : "members", input.raceSelection === "picked" ? "picked" : "all")
+    .bind(ctx.clubId, name, slug, system.id, (maxOrder?.m ?? 0) + 1, iso(now), input.visibility === "admin" ? "admin" : "members", input.raceSelection === "picked" ? "picked" : "all")
     .run();
   const id = res.meta.last_row_id!;
   await ctx.db
@@ -875,15 +907,15 @@ export async function pollLive(ctx: Ctx): Promise<{ polled: number[] }> {
   // Cheap DB-only check first: candidate races are those dated within the last 3 days or switched on.
   const from = sastDate(new Date(now.getTime() - 3 * 24 * 60 * 60 * 1000));
   const candidates = await ctx.db
-    .prepare("SELECT * FROM race WHERE club_id = ? AND live_mode != 'off' AND (race_date >= ? OR live_mode = 'on')")
-    .bind(CLUB_ID, from)
+    .prepare("SELECT * FROM race WHERE club_id IN (SELECT id FROM club WHERE source = 'benzing') AND live_mode != 'off' AND (race_date >= ? OR live_mode = 'on')")
+    .bind(from)
     .all<RaceRow>();
   const active = candidates.results.filter((r) => isLiveActive(r, now));
   if (active.length === 0) return { polled: [] };
-  const c = await club(ctx.db);
   const polled: number[] = [];
   for (const race of active) {
     try {
+      const c = await club(ctx.db, race.club_id);
       const live = await ctx.benzing.liveArrivals(c, race.benzing_race_id);
       const arrivals: StoredArrival[] = live.arrivals.map((a, i) => ({
         listOrder: i + 1,

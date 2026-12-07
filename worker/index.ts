@@ -7,7 +7,7 @@ import { pollLive } from "../src/server/services";
 export default {
   async scheduled(_event: unknown, env: Env, ctx: { waitUntil(p: Promise<unknown>): void }) {
     ctx.waitUntil(
-      pollLive({ db: env.DB, benzing: new BenzingClient(), now: () => new Date() }).then((r) => {
+      pollLive({ db: env.DB, clubId: 1, benzing: new BenzingClient(), now: () => new Date() }).then((r) => {
         if (r.polled.length) console.log(`live poll: races ${r.polled.join(", ")}`);
       }),
     );

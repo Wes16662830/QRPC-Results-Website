@@ -57,10 +57,22 @@ async function handle<T>(res: Response): Promise<T> {
   return data as T;
 }
 
-export const get = <T,>(path: string) => fetch(path, { credentials: "same-origin" }).then((r) => handle<T>(r));
+/** The club picked in the header (ClubProvider keeps this in step). Sent as ?org= on API calls. */
+let currentOrg = 1;
+export const setApiOrg = (org: number) => {
+  currentOrg = org;
+};
+const CLUBLESS = new Set(["/api/session", "/api/login", "/api/logout", "/api/clubs"]);
+export function withOrg(path: string): string {
+  const bare = path.split("?")[0]!;
+  if (!bare.startsWith("/api/") || CLUBLESS.has(bare) || /[?&]org=/.test(path)) return path;
+  return `${path}${path.includes("?") ? "&" : "?"}org=${currentOrg}`;
+}
+
+export const get = <T,>(path: string) => fetch(withOrg(path), { credentials: "same-origin" }).then((r) => handle<T>(r));
 
 export const post = <T,>(path: string, body: unknown = {}) =>
-  fetch(path, {
+  fetch(withOrg(path), {
     method: "POST",
     credentials: "same-origin",
     headers: { "Content-Type": "application/json", "X-QRPC": "1" },

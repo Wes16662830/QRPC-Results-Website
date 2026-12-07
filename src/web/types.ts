@@ -16,11 +16,17 @@ export interface RaceSummary {
   kind: "race" | "training";
   included: boolean;
   liveMode: "auto" | "on" | "off";
+  clubId: number;
+  locationId: number | null;
+  nightStart: string | null;
+  nightEnd: string | null;
   state: RaceState;
   /** Only on race lists: */
   calculated?: boolean;
   draftWaiting?: boolean;
   hasFullResult?: boolean;
+  hasImport?: boolean;
+  linkedRaceIds?: number[];
 }
 
 export interface FullRow {
@@ -102,6 +108,7 @@ export interface AdminRaceDetail extends RaceDetail {
   benzingResultUrl: string | null;
   resultTypes: { id: number; typeName: string; percentage: number; active: boolean }[];
   fullResultId: number | null;
+  lastImport: { filename: string; at: string; by: string } | null;
 }
 
 export interface Standing {
@@ -128,8 +135,8 @@ export interface Championship {
 
 export interface Home {
   season: number;
-  competition: CompetitionInfo;
-  latestRace: { race: RaceSummary; returned: number; competition: CompetitionInfo; top: Calc["fanciers"]; firstBird: BirdRef | null } | null;
+  competition: CompetitionInfo | null;
+  latestRace: { race: RaceSummary; returned: number; competition: CompetitionInfo | null; top: Calc["fanciers"]; firstBird: BirdRef | null } | null;
   championshipTop5: Standing[];
   racesCounted: number;
   nextRace: RaceSummary | null;

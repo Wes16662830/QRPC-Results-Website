@@ -2,11 +2,13 @@ import { Link } from "react-router";
 import { fmtDate, fmtDuration, fmtPoints, fmtSpeed } from "../format";
 import { useApi } from "../hooks";
 import { useSeason } from "../season";
+import { useClub } from "../club";
 import type { Home, Margin, SeasonStats } from "../types";
 import { Card, ErrorBox, FancierLink, Loading, PageTitle, Stat, StateBadge } from "../ui";
 
 export function HomePage() {
   const { season } = useSeason();
+  const { club } = useClub();
   const { data, error } = useApi<Home>(season ? `/api/home?season=${season}` : null);
   if (error) return <ErrorBox error={error} />;
   if (!data) return <Loading />;
@@ -14,7 +16,7 @@ export function HomePage() {
 
   return (
     <>
-      <PageTitle title={`${data.season} season`} sub="Queenstown Racing Pigeon Club" />
+      <PageTitle title={`${data.season} season`} sub={club?.name ?? "Queenstown Racing Pigeon Club"} />
 
       {data.liveRaces.length > 0 && (
         <Link to="/live" className="mb-4 flex items-center justify-between rounded-xl bg-live px-4 py-3 font-semibold text-white">
@@ -70,7 +72,7 @@ export function HomePage() {
           )}
         </Card>
 
-        <Card title={`${data.competition.name}: top 5`} right={<Link to="/championship" className="text-sm text-muted underline">Full table</Link>}>
+        {data.competition && <Card title={`${data.competition.name}: top 5`} right={<Link to="/championship" className="text-sm text-muted underline">Full table</Link>}>
           {data.championshipTop5.length ? (
             <>
               <ol className="space-y-1.5">
@@ -89,7 +91,7 @@ export function HomePage() {
           ) : (
             <p className="text-sm text-muted">No races published yet.</p>
           )}
-        </Card>
+        </Card>}
 
         <Card title="Next race">
           {data.nextRace ? (
@@ -101,7 +103,7 @@ export function HomePage() {
               </p>
             </>
           ) : (
-            <p className="text-sm text-muted">No upcoming race for {data.season} in Benzing yet.</p>
+            <p className="text-sm text-muted">No upcoming race for {data.season} yet.</p>
           )}
         </Card>
       </div>

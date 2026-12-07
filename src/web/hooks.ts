@@ -1,10 +1,13 @@
 import { useCallback, useEffect, useState } from "react";
 import { ApiError, get } from "./api";
+import { useClub } from "./club";
 
 export function useApi<T>(path: string | null, refreshMs?: number) {
   const [data, setData] = useState<T | null>(null);
   const [error, setError] = useState<ApiError | null>(null);
   const [loading, setLoading] = useState(true);
+  // Reload when the club changes (get() adds ?org= itself).
+  const { org } = useClub();
 
   const load = useCallback(async () => {
     if (!path) return;
@@ -16,7 +19,7 @@ export function useApi<T>(path: string | null, refreshMs?: number) {
     } finally {
       setLoading(false);
     }
-  }, [path]);
+  }, [path, org]); // eslint-disable-line react-hooks/exhaustive-deps
 
   useEffect(() => {
     setLoading(true);

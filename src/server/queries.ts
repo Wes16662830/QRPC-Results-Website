@@ -3,7 +3,7 @@ import { calculateSeason } from "../core/scoring/fiveBird";
 import { applyDistanceFactor } from "../core/scoring/distance";
 import { ratioSeason } from "../core/scoring/extraSystems";
 import { getSystem, MissingRaceSettings, usesBaseRace } from "../core/scoring/systems";
-import { CLUB_ID, type D1Database } from "./env";
+import type { D1Database } from "./env";
 import {
   baseBirdsFor, distanceFor, competition as loadCompetition, competitionExclusions, competitionInclusions, competitionUsesRace, competitions, getRace, isLiveActive, raceParamsFor, sastDate, scoreSnapshot, UserError,
   type CalcRow, type CompetitionRow, type RaceRow, type StoredArrival, type StoredCalcResult,
@@ -43,14 +43,14 @@ export function competitionInfo(c: CompetitionRow) {
 }
 
 /** Members see active, member-visible competitions only. */
-export async function listCompetitions(db: D1Database, opts: { activeOnly?: boolean; membersOnly?: boolean } = { activeOnly: true, membersOnly: true }) {
-  return (await competitions(db, opts)).map(competitionInfo);
+export async function listCompetitions(db: D1Database, clubId: number, opts: { activeOnly?: boolean; membersOnly?: boolean } = { activeOnly: true, membersOnly: true }) {
+  return (await competitions(db, clubId, opts)).map(competitionInfo);
 }
 
 export type RaceState = "upcoming" | "live" | "awaiting" | "draft" | "published";
 
-async function fancierNames(db: D1Database): Promise<Map<string, string>> {
-  const rows = await db.prepare("SELECT id, name FROM fancier WHERE club_id = ?").bind(CLUB_ID).all<{ id: number; name: string }>();
+async function fancierNames(db: D1Database, clubId: number): Promise<Map<string, string>> {
+  const rows = await db.prepare("SELECT id, name FROM fancier WHERE club_id = ?").bind(clubId).all<{ id: number; name: string }>();
   return new Map(rows.results.map((r) => [String(r.id), r.name]));
 }
 
@@ -70,11 +70,15 @@ function raceSummary(r: RaceRow, state: RaceState) {
     kind: r.kind,
     included: r.included === 1,
     liveMode: r.live_mode,
+    clubId: r.club_id,
+    locationId: r.location_id,
+    nightStart: r.night_start,
+    nightEnd: r.night_end,
     state,
   };
 }
 
-async function raceStates(db: D1Database, now: Date): Promise<Map<number, RaceState>> {
+async function raceStates(db: D1Database, clubId: number, now: Date): Promise<Map<number, RaceState>> {
   const rows = await db
     .prepare(
       `SELECT r.*,
@@ -82,7 +86,7 @@ async function raceStates(db: D1Database, now: Date): Promise<Map<number, RaceSt
         EXISTS (SELECT 1 FROM race_calc c WHERE c.race_id = r.id AND c.status = 'draft') AS has_draft
        FROM race r WHERE r.club_id = ?`,
     )
-    .bind(CLUB_ID)
+    .bind(clubId)
     .all<RaceRow & { has_published: number; has_draft: number }>();
   const today = sastDate(now);
   return new Map(
@@ -93,26 +97,28 @@ async function raceStates(db: D1Database, now: Date): Promise<Map<number, RaceSt
   );
 }
 
-export async function seasons(db: D1Database): Promise<number[]> {
-  const rows = await db.prepare("SELECT DISTINCT season FROM race WHERE club_id = ? ORDER BY season DESC").bind(CLUB_ID).all<{ season: number }>();
+export async function seasons(db: D1Database, clubId: number): Promise<number[]> {
+  const rows = await db.prepare("SELECT DISTINCT season FROM race WHERE club_id = ? ORDER BY season DESC").bind(clubId).all<{ season: number }>();
   return rows.results.map((r) => r.season);
 }
 
-export async function defaultSeason(db: D1Database, now: Date): Promise<number> {
-  return (await seasons(db))[0] ?? now.getUTCFullYear();
+export async function defaultSeason(db: D1Database, clubId: number, now: Date): Promise<number> {
+  return (await seasons(db, clubId))[0] ?? now.getUTCFullYear();
 }
 
-export async function listRaces(db: D1Database, season: number, now: Date) {
+export async function listRaces(db: D1Database, clubId: number, season: number, now: Date) {
   const rows = await db
     .prepare(
       `SELECT r.*,
         EXISTS (SELECT 1 FROM snapshot s WHERE s.race_id = r.id AND s.source = 'sheet') AS has_sheet,
-        EXISTS (SELECT 1 FROM race_calc c WHERE c.race_id = r.id AND c.status = 'draft') AS has_draft_calc
+        EXISTS (SELECT 1 FROM race_calc c WHERE c.race_id = r.id AND c.status = 'draft') AS has_draft_calc,
+        EXISTS (SELECT 1 FROM manual_import m WHERE m.race_id = r.id) AS has_import,
+        (SELECT group_concat(j.source_race_id) FROM joint_link j WHERE j.joint_race_id = r.id) AS linked
        FROM race r WHERE r.club_id = ? AND r.season = ? ORDER BY r.race_date, r.race_number`,
     )
-    .bind(CLUB_ID, season)
-    .all<RaceRow & { has_sheet: number; has_draft_calc: number }>();
-  const states = await raceStates(db, now);
+    .bind(clubId, season)
+    .all<RaceRow & { has_sheet: number; has_draft_calc: number; has_import: number; linked: string | null }>();
+  const states = await raceStates(db, clubId, now);
   return rows.results.map((r) => ({
     ...raceSummary(r, states.get(r.id)!),
     /** Results imported from Benzing at least once. */
@@ -120,6 +126,10 @@ export async function listRaces(db: D1Database, season: number, now: Date) {
     /** A draft is waiting to be published (possibly replacing a published result). */
     draftWaiting: r.has_draft_calc === 1,
     hasFullResult: r.full_result_id !== null,
+    /** Manual clubs: a spreadsheet has been imported. */
+    hasImport: r.has_import === 1,
+    /** Joint club: the club races merged into this one. */
+    linkedRaceIds: r.linked ? r.linked.split(",").map(Number) : [],
   }));
 }
 
@@ -175,8 +185,8 @@ function fullResult(arrivals: StoredArrival[]) {
 
 async function buildRaceDetail(db: D1Database, raceId: number, now: Date, opts: { admin: boolean }) {
   const race = await getRace(db, raceId);
-  const states = await raceStates(db, now);
-  const names = await fancierNames(db);
+  const states = await raceStates(db, race.club_id, now);
+  const names = await fancierNames(db, race.club_id);
   const sheet = await db
     .prepare("SELECT id, fetched_at, header_json, arrivals_json, benzing_recalculated, source_url FROM snapshot WHERE race_id = ? AND source = 'sheet' ORDER BY id DESC LIMIT 1")
     .bind(raceId)
@@ -207,7 +217,7 @@ async function buildRaceDetail(db: D1Database, raceId: number, now: Date, opts: 
       ...decorateCalc(JSON.parse(c.result_json) as StoredCalcResult, names, snapArrivals),
     };
   };
-  const comps = await competitions(db, opts.admin ? {} : { activeOnly: true, membersOnly: true });
+  const comps = await competitions(db, race.club_id, opts.admin ? {} : { activeOnly: true, membersOnly: true });
   const raceParams = opts.admin ? await raceParamsFor(db, raceId) : new Map<number, Record<string, unknown>>();
   const results = [];
   for (const comp of comps) {
@@ -250,8 +260,12 @@ export async function adminRaceDetail(db: D1Database, raceId: number, now: Date)
     .prepare("SELECT id, scope, target, reason, actor, created_at, revoked_at, revoked_by FROM override WHERE race_id = ? ORDER BY id DESC")
     .bind(raceId)
     .all<{ id: number; scope: "bird" | "fancier"; target: string; reason: string; actor: string; created_at: string; revoked_at: string | null; revoked_by: string | null }>();
+  const imported = await db.prepare("SELECT filename, created_at, actor FROM manual_import WHERE race_id = ? ORDER BY id DESC LIMIT 1").bind(raceId).first<{ filename: string; created_at: string; actor: string }>();
+  const links = await db.prepare("SELECT source_race_id FROM joint_link WHERE joint_race_id = ?").bind(raceId).all<{ source_race_id: number }>();
   return {
     ...detail,
+    race: { ...detail.race, hasImport: Boolean(imported), linkedRaceIds: links.results.map((l) => l.source_race_id) },
+    lastImport: imported ? { filename: imported.filename, at: imported.created_at, by: imported.actor } : null,
     overrides: overrides.results,
     benzingResultUrl: detail.sourceUrl,
     resultTypes: race.results_json ? (JSON.parse(race.results_json) as { id: number; typeName: string; percentage: number; active: boolean }[]) : [],
@@ -262,12 +276,16 @@ export async function adminRaceDetail(db: D1Database, raceId: number, now: Date)
 /** Season standings for one competition, from PUBLISHED race results only. */
 export async function championship(
   db: D1Database,
+  clubId: number,
   competitionRef: number | string | null,
   season: number,
   opts: { admin?: boolean; upTo?: { date: string; number: number | null } } = {},
 ) {
   const comp =
-    competitionRef === null ? (await competitions(db, { activeOnly: true, membersOnly: !opts.admin }))[0]! : await loadCompetition(db, competitionRef);
+    competitionRef === null
+      ? (await competitions(db, clubId, { activeOnly: true, membersOnly: !opts.admin }))[0]
+      : await loadCompetition(db, typeof competitionRef === "string" && /^\d+$/.test(competitionRef) ? Number(competitionRef) : competitionRef, clubId);
+  if (!comp) throw new UserError("This club has no competitions yet.", 404);
   if (!opts.admin && comp.visibility !== "members") throw new UserError("Competition not found", 404);
   const system = getSystem(comp.system);
   const picked = comp.race_selection === "picked" ? await competitionInclusions(db, comp.id) : null;
@@ -280,13 +298,13 @@ export async function championship(
          WHERE r.club_id = ? AND r.season = ? AND r.kind = 'race' AND r.included = 1
          ORDER BY r.race_date, r.race_number`,
       )
-      .bind(comp.id, CLUB_ID, season)
+      .bind(comp.id, comp.club_id, season)
       .all<{ id: number; name: string; race_date: string; race_number: number | null; calc_id: number }>()
   ).results
     .filter((r) => (picked ? picked.has(r.id) : !excluded.has(r.id)))
     // "As of" a race (weekly leaderboard): only races up to and including it.
     .filter((r) => !opts.upTo || r.race_date < opts.upTo.date || (r.race_date === opts.upTo.date && (r.race_number ?? 0) <= (opts.upTo.number ?? 0)));
-  const names = await fancierNames(db);
+  const names = await fancierNames(db, comp.club_id);
   const racesCounted = comp.races_counted === "all" ? ("all" as const) : { best: comp.best_x ?? races.length };
   const base = {
     season,
@@ -333,7 +351,7 @@ export async function championship(
        JOIN race_calc c ON c.id = s.race_calc_id AND c.status = 'published' AND c.competition_id = ?
        JOIN race r ON r.id = c.race_id WHERE r.club_id = ? AND r.season = ?`,
     )
-    .bind(comp.id, CLUB_ID, season)
+    .bind(comp.id, comp.club_id, season)
     .all<{ race_calc_id: number; fancier_id: number; score: number; points: number | null; basketed: number | null }>();
   const forRace = (calcId: number) => scores.results.filter((s) => s.race_calc_id === calcId);
 
@@ -377,7 +395,7 @@ export async function championship(
 }
 
 export async function fancierDetail(db: D1Database, fancierId: number, season: number) {
-  const f = await db.prepare("SELECT id, name FROM fancier WHERE id = ? AND club_id = ?").bind(fancierId, CLUB_ID).first<{ id: number; name: string }>();
+  const f = await db.prepare("SELECT id, name, club_id FROM fancier WHERE id = ?").bind(fancierId).first<{ id: number; name: string; club_id: number }>();
   if (!f) return null;
   const rows = await db
     .prepare(
@@ -388,13 +406,13 @@ export async function fancierDetail(db: D1Database, fancierId: number, season: n
     .bind(fancierId, season)
     .all<{ id: number; name: string; race_date: string; kind: string; included: number; basketed: number; returned: number }>();
   // Bird competitions rank birds, not fanciers, so they are left off the fancier page.
-  const comps = (await competitions(db, { activeOnly: true, membersOnly: true })).filter((c) => getSystem(c.system).entity === "fancier");
+  const comps = (await competitions(db, f.club_id, { activeOnly: true, membersOnly: true })).filter((c) => getSystem(c.system).entity === "fancier");
   const published = await db
     .prepare(
       `SELECT c.race_id, c.competition_id, c.result_json FROM race_calc c JOIN race r ON r.id = c.race_id
        WHERE c.status = 'published' AND r.season = ? AND r.club_id = ?`,
     )
-    .bind(season, CLUB_ID)
+    .bind(season, f.club_id)
     .all<{ race_id: number; competition_id: number; result_json: string }>();
   const races = rows.results.map((r) => {
     const perCompetition: Record<string, { score: number; n: number; birds: { ring: string; benzingPosition: number; scoringPosition: number; points: number }[] } | null> = {};
@@ -416,14 +434,15 @@ export async function fancierDetail(db: D1Database, fancierId: number, season: n
   });
   const standings = [];
   for (const comp of comps) {
-    const champ = await championship(db, comp.id, season);
+    const champ = await championship(db, f.club_id, comp.id, season);
     const s = champ.standings.find((x) => x.fancierId === fancierId);
     standings.push({ competition: competitionInfo(comp), rank: s?.rank ?? null, total: s?.total ?? 0, of: champ.standings.length });
   }
   const basketed = races.reduce((s, r) => s + r.basketed, 0);
   const returned = races.reduce((s, r) => s + r.returned, 0);
   return {
-    fancier: f,
+    fancier: { id: f.id, name: f.name },
+    clubId: f.club_id,
     season,
     competitions: comps.map(competitionInfo),
     totals: { basketed, returned, returnPct: basketed ? Math.round((returned / basketed) * 1000) / 10 : null },
@@ -433,10 +452,10 @@ export async function fancierDetail(db: D1Database, fancierId: number, season: n
 }
 
 /** Live board: active races with provisional standings computed on read (never stored as results). */
-export async function live(db: D1Database, now: Date) {
-  const rows = await db.prepare("SELECT * FROM race WHERE club_id = ? AND live_mode != 'off'").bind(CLUB_ID).all<RaceRow>();
+export async function live(db: D1Database, clubId: number, now: Date) {
+  const rows = await db.prepare("SELECT * FROM race WHERE club_id = ? AND live_mode != 'off'").bind(clubId).all<RaceRow>();
   const active = rows.results.filter((r) => isLiveActive(r, now));
-  const comps = await competitions(db, { activeOnly: true, membersOnly: true });
+  const comps = active.length ? await competitions(db, clubId, { activeOnly: true, membersOnly: true }) : [];
   const out = [];
   for (const race of active) {
     const raceParams = await raceParamsFor(db, race.id);
@@ -446,7 +465,7 @@ export async function live(db: D1Database, now: Date) {
       .first<{ fetched_at: string; arrivals_json: string }>();
     const arrivals = snap ? (JSON.parse(snap.arrivals_json) as StoredArrival[]) : [];
     // Provisional scoring keys on names when a live fancier has no row yet.
-    const names = new Map<string, string>([...(await fancierNames(db))]);
+    const names = new Map<string, string>([...(await fancierNames(db, clubId))]);
     for (const a of arrivals) names.set(`name:${a.fancierName}`, a.fancierName);
     const provisional = [];
     for (const comp of comps) {
@@ -454,7 +473,7 @@ export async function live(db: D1Database, now: Date) {
         const system = getSystem(comp.system);
         const baseBirds = usesBaseRace(system, system.parse(JSON.parse(comp.params_json))) ? await baseBirdsFor(db, comp, race.season) : null;
         const distance = await distanceFor(db, comp, race);
-        const raw = await scoreSnapshot(db, arrivals, comp, [], raceParams.get(comp.id) ?? null, race.basketed_total, baseBirds);
+        const raw = await scoreSnapshot(db, clubId, arrivals, comp, [], raceParams.get(comp.id) ?? null, race.basketed_total, baseBirds);
         const calc = distance ? { ...applyDistanceFactor(raw, distance.factor), distance } : raw;
         provisional.push({ competition: competitionInfo(comp), result: decorateCalc({ ...calc, warnings: [] }, names, arrivals) });
       } catch (e) {
@@ -485,7 +504,7 @@ export function winningMarginSeconds(winnerDistanceM: number, winnerSpeedMilli: 
  * "Season so far" facts for the home page, from published races only (a race counts once any of its
  * results is published, so members never see figures from races still being checked).
  */
-export async function seasonStats(db: D1Database, season: number) {
+export async function seasonStats(db: D1Database, clubId: number, season: number) {
   const races = (
     await db
       .prepare(
@@ -496,7 +515,7 @@ export async function seasonStats(db: D1Database, season: number) {
            AND EXISTS (SELECT 1 FROM race_calc c WHERE c.race_id = r.id AND c.status = 'published')
          ORDER BY r.race_date, r.race_number`,
       )
-      .bind(CLUB_ID, season)
+      .bind(clubId, season)
       .all<{ id: number; name: string; race_date: string; basketed_total: number | null; arrivals_json: string | null }>()
   ).results.filter((r) => r.arrivals_json);
   if (races.length === 0) return null;
@@ -566,9 +585,9 @@ export async function seasonStats(db: D1Database, season: number) {
     .sort((a, b) => b.pct - a.pct || b.returned - a.returned);
 
   // Best bird so far: the member-visible best-bird competition, if there is one.
-  const comps = await competitions(db, { activeOnly: true, membersOnly: true });
+  const comps = await competitions(db, clubId, { activeOnly: true, membersOnly: true });
   const birdComp = comps.find((c) => c.slug === "best-bird") ?? comps.find((c) => getSystem(c.system).entity === "bird");
-  const bestBird = birdComp ? await championship(db, birdComp.id, season) : null;
+  const bestBird = birdComp ? await championship(db, clubId, birdComp.id, season) : null;
 
   return {
     racesFlown: races.length,
@@ -592,39 +611,39 @@ export async function seasonStats(db: D1Database, season: number) {
 }
 
 /** Home page for one season (default: the latest season with races). */
-export async function home(db: D1Database, now: Date, seasonParam?: number) {
-  const season = seasonParam ?? (await defaultSeason(db, now));
+export async function home(db: D1Database, clubId: number, now: Date, seasonParam?: number) {
+  const season = seasonParam ?? (await defaultSeason(db, clubId, now));
   const latest = await db
     .prepare(
       `SELECT r.id FROM race r JOIN race_calc c ON c.race_id = r.id AND c.status = 'published'
        WHERE r.club_id = ? AND r.season = ? ORDER BY r.race_date DESC LIMIT 1`,
     )
-    .bind(CLUB_ID, season)
+    .bind(clubId, season)
     .first<{ id: number }>();
   const next = await db
     .prepare("SELECT * FROM race WHERE club_id = ? AND season = ? AND kind = 'race' AND race_date >= ? ORDER BY race_date LIMIT 1")
-    .bind(CLUB_ID, season, sastDate(now))
+    .bind(clubId, season, sastDate(now))
     .first<RaceRow>();
-  const champ = await championship(db, null, season);
+  const champ = (await competitions(db, clubId, { activeOnly: true, membersOnly: true })).length ? await championship(db, clubId, null, season) : null;
   const latestDetail = latest ? await raceDetail(db, latest.id, now) : null;
-  const liveNow = await live(db, now);
+  const liveNow = await live(db, clubId, now);
   return {
     season,
     latestRace: latestDetail
       ? {
           race: latestDetail.race,
           returned: latestDetail.returned,
-          competition: champ.competition,
-          top: latestDetail.results.find((r) => r.competition.id === champ.competition.id)?.published?.fanciers.slice(0, 5) ?? [],
+          competition: champ?.competition ?? null,
+          top: latestDetail.results.find((r) => r.competition.id === champ?.competition.id)?.published?.fanciers.slice(0, 5) ?? [],
           firstBird: latestDetail.firstBird,
         }
       : null,
-    competition: champ.competition,
-    championshipTop5: champ.standings.slice(0, 5),
-    racesCounted: champ.races.length,
+    competition: champ?.competition ?? null,
+    championshipTop5: champ?.standings.slice(0, 5) ?? [],
+    racesCounted: champ?.races.length ?? 0,
     nextRace: next ? raceSummary(next, isLiveActive(next, now) ? "live" : "upcoming") : null,
     liveRaces: liveNow.races.map((r) => ({ id: r.race.id, name: r.race.name, arrivals: r.arrivals.length })),
-    stats: await seasonStats(db, season),
+    stats: await seasonStats(db, clubId, season),
   };
 }
 
@@ -634,10 +653,11 @@ export async function home(db: D1Database, now: Date, seasonParam?: number) {
  */
 export async function leaderboard(
   db: D1Database,
+  clubId: number,
   season: number,
   opts: { raceId?: number; club?: string | null; bird?: string | null } = {},
 ) {
-  const comps = await competitions(db, { activeOnly: true, membersOnly: true });
+  const comps = await competitions(db, clubId, { activeOnly: true, membersOnly: true });
   const clubComp = (opts.club ? comps.find((c) => c.slug === opts.club) : null) ?? comps.find((c) => getSystem(c.system).entity === "fancier") ?? null;
   const birdComp = (opts.bird ? comps.find((c) => c.slug === opts.bird) : null) ?? comps.find((c) => c.slug === "best-bird") ?? comps.find((c) => getSystem(c.system).entity === "bird") ?? null;
   if (!clubComp) throw new UserError("No club championship to show.", 404);
@@ -651,10 +671,10 @@ export async function leaderboard(
            AND EXISTS (SELECT 1 FROM race_calc c WHERE c.race_id = r.id AND c.competition_id = ? AND c.status = 'published')
          ORDER BY r.race_date, r.race_number`,
       )
-      .bind(CLUB_ID, season, clubComp.id)
+      .bind(clubId, season, clubComp.id)
       .all<{ id: number; name: string; race_date: string; race_number: number | null; basketed_total: number | null }>()
   ).results;
-  const seasonRaces = await db.prepare("SELECT COUNT(*) AS n FROM race WHERE club_id = ? AND season = ? AND kind = 'race' AND included = 1").bind(CLUB_ID, season).first<{ n: number }>();
+  const seasonRaces = await db.prepare("SELECT COUNT(*) AS n FROM race WHERE club_id = ? AND season = ? AND kind = 'race' AND included = 1").bind(clubId, season).first<{ n: number }>();
   const index = opts.raceId ? weeks.findIndex((w) => w.id === opts.raceId) : weeks.length - 1;
   if (index < 0) {
     if (opts.raceId) throw new UserError("That race has no published result yet.", 404);
@@ -665,8 +685,8 @@ export async function leaderboard(
   const at = (w: { race_date: string; race_number: number | null }) => ({ date: w.race_date, number: w.race_number });
 
   const withMovement = async (comp: CompetitionRow, limit: number) => {
-    const now = await championship(db, comp.id, season, { upTo: at(week) });
-    const before = prev ? await championship(db, comp.id, season, { upTo: at(prev) }) : null;
+    const now = await championship(db, clubId, comp.id, season, { upTo: at(week) });
+    const before = prev ? await championship(db, clubId, comp.id, season, { upTo: at(prev) }) : null;
     const key = (s: { ring?: string; fancierId: number | null }) => s.ring ?? String(s.fancierId);
     const prevRank = new Map((before?.standings ?? []).map((s) => [key(s as { ring?: string; fancierId: number | null }), s.rank]));
     const leader = now.standings[0]?.total ?? 0;
@@ -704,13 +724,13 @@ export async function leaderboard(
   };
 }
 
-export async function adminOverview(db: D1Database, now: Date) {
+export async function adminOverview(db: D1Database, clubId: number, now: Date) {
   const alerts = await db.prepare("SELECT * FROM alert WHERE resolved_at IS NULL ORDER BY id DESC LIMIT 50").all();
   const drafts = await db
     .prepare("SELECT c.id, c.race_id, r.name, c.created_at FROM race_calc c JOIN race r ON r.id = c.race_id WHERE c.status = 'draft' ORDER BY c.id DESC")
     .all();
-  const lastSync = await db.prepare("SELECT MAX(synced_at) AS at FROM race WHERE club_id = ?").bind(CLUB_ID).first<{ at: string | null }>();
-  const lastLive = await db.prepare("SELECT MAX(live_last_polled_at) AS at FROM race WHERE club_id = ?").bind(CLUB_ID).first<{ at: string | null }>();
+  const lastSync = await db.prepare("SELECT MAX(synced_at) AS at FROM race WHERE club_id = ?").bind(clubId).first<{ at: string | null }>();
+  const lastLive = await db.prepare("SELECT MAX(live_last_polled_at) AS at FROM race WHERE club_id = ?").bind(clubId).first<{ at: string | null }>();
   const pw = await db.prepare("SELECT value FROM app_setting WHERE key = 'member_password'").first();
   return {
     alerts: alerts.results,
@@ -718,7 +738,7 @@ export async function adminOverview(db: D1Database, now: Date) {
     lastRaceSync: lastSync?.at ?? null,
     lastLivePoll: lastLive?.at ?? null,
     memberPasswordSet: Boolean(pw),
-    season: await defaultSeason(db, now),
-    seasons: await seasons(db),
+    season: await defaultSeason(db, clubId, now),
+    seasons: await seasons(db, clubId),
   };
 }

@@ -1,4 +1,5 @@
 import { useApi } from "../hooks";
+import { useClub } from "../club";
 import type { CompetitionInfo } from "../types";
 import { Card, PageTitle, TableWrap } from "../ui";
 
@@ -26,10 +27,41 @@ export function RulesPage() {
   const scaleN = fixed ? maxPoints : firstRace ? BASE_2026 : MOOI_N;
   const glenn = GLENN.map((g) => ({ ...g, points: Math.max(0, scaleN - g.scoring + 1) }));
   const glennTotal = glenn.reduce((sum, g) => sum + g.points, 0);
+  const { club } = useClub();
+  const source = club?.source ?? "benzing";
   return (
     <>
-      <PageTitle title="Rules" sub="How the club's results and championships are worked out" />
+      <PageTitle title="Rules" sub={`How ${club?.shortName ?? "the club"}'s results and championships are worked out`} />
       <div className="space-y-4">
+        {source !== "benzing" && (
+          <Card title={source === "manual" ? "How speeds are worked out" : "How the joint result is built"}>
+            {source === "manual" ? (
+              <ul className="list-disc space-y-2 pl-5 text-sm leading-relaxed">
+                <li>
+                  <strong>Distance:</strong> from the liberation site to each member's loft coordinates, on the WGS84 earth model (Vincenty's formula, as used by
+                  racing federations), to the metre.
+                </li>
+                <li>
+                  <strong>Flying time:</strong> from liberation to the clock time entered for the bird. For birds home on a later day, the race's night hours (when the
+                  clock stops) are left out.
+                </li>
+                <li>
+                  <strong>Speed</strong> = distance ÷ flying time, in metres per minute. The full result lists every bird home, fastest first; equal speeds share a
+                  place.
+                </li>
+                <li>Times are entered from the club's race sheet by the admin and checked before results are published.</li>
+              </ul>
+            ) : (
+              <ul className="list-disc space-y-2 pl-5 text-sm leading-relaxed">
+                <li>A joint race combines each club's own result for the same liberation: every bird home, from every club, ranked by speed.</li>
+                <li>
+                  QRPC speeds come from Benzing's electronic clocks; other clubs' speeds are worked out from hand-entered clock times and loft coordinates.
+                </li>
+                <li>The joint competitions below then score that combined result exactly as each club scores its own.</li>
+              </ul>
+            )}
+          </Card>
+        )}
         {comps && comps.length > 1 && (
           <Card title="Competitions">
             <ul className="space-y-2 text-sm">
@@ -44,7 +76,10 @@ export function RulesPage() {
         <h2 className="pt-2 text-lg font-semibold">{five?.name ?? "5-bird championship"}</h2>
         <Card title="For each race">
           <ol className="list-decimal space-y-2 pl-5 text-sm leading-relaxed">
-            <li>We start from Benzing's <strong>full result</strong>: every bird that came home, fastest (highest m/min) first. Benzing's own points and championships are not used.</li>
+            <li>
+              We start from the race's <strong>full result</strong>: every bird that came home, fastest (highest m/min) first.
+              {source === "benzing" && " Benzing's own points and championships are not used."}
+            </li>
             <li>For each fancier we keep only their <strong>first {x} birds home</strong>, however late they arrive. Every other bird is removed.</li>
             {fixed ? (
               <li>
