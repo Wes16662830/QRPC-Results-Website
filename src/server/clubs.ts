@@ -78,7 +78,7 @@ export async function updateClub(ctx: Ctx, clubId: number, input: { name?: strin
   await audit(ctx.db, ctx.now(), actor, "club-update", "club", clubId, { before: { name: c.name, shortName: c.short_name }, after: { name, shortName } });
 }
 
-async function manualClub(db: D1Database, clubId: number) {
+export async function manualClub(db: D1Database, clubId: number) {
   const c = await getClub(db, clubId);
   if (c.source !== "manual") throw new UserError(`${c.name} gets its results from ${c.source === "benzing" ? "Benzing" : "the clubs it joins"}, not from a spreadsheet.`);
   return c;
@@ -236,7 +236,7 @@ export interface ImportUpload {
   basketing: BasketingRow[];
 }
 
-function cleanUpload(raw: unknown): ImportUpload {
+export function cleanUpload(raw: unknown): ImportUpload {
   const u = (raw ?? {}) as Partial<ImportUpload>;
   if (!Array.isArray(u.arrivals) || !Array.isArray(u.basketing)) throw new UserError("The import needs an Arrivals and a Basketing sheet.");
   if (u.arrivals.length > 5000 || u.basketing.length > 500) throw new UserError("That sheet is too big for one race.");

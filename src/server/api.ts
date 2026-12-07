@@ -15,6 +15,7 @@ import {
   clubInfo, createClub, createJointRace, createManualRace, deleteRace, importManual, listClubs, listLocations, listMembers, previewImport, saveLocation, saveMember, updateClub,
   updateManualRace,
 } from "./clubs";
+import { dismissSubmission, getSubmission, importSubmission, listSubmissions, setUploadCode, submitInfo, submitPreview, submitSheet } from "./submissions";
 import {
   addOverride, audit, getClub, calculateResults, createCompetition, publish, recalculateRace, recalculateSeason,
   revokeOverride, setCompetitionRace, setCompetitionRaceParams, syncRaces, updateCompetition, updateRace, UserError, type Ctx,
@@ -135,6 +136,13 @@ async function handleApiInner(request: Request, env: Env, deps: ApiDeps = {}): P
       return json({ member, admin: Boolean(admin) });
     }
     if (!member) return json({ error: "Please sign in." }, 401);
+    // Race-sheet drop-off for spreadsheet clubs (members who also hold the club's upload code).
+    if (path === "/api/submit/info") return json(await submitInfo(db, clubId));
+    if ((path === "/api/submit" || path === "/api/submit/preview") && request.method === "POST") {
+      const ip = request.headers.get("CF-Connecting-IP") ?? "unknown";
+      const b = await body<Record<string, unknown>>(request);
+      return json(path.endsWith("preview") ? await submitPreview(ctx, b, ip) : await submitSheet(ctx, b, ip));
+    }
     if (request.method !== "GET") return json({ error: "Not found" }, 404);
 
     if (path === "/api/home") return json(await home(db, clubId, now, Number(url.searchParams.get("season")) || undefined));
@@ -269,9 +277,28 @@ async function adminRoutes(
   }
   if (path === "/api/admin/clubs") {
     if (post) return json(await createClub(ctx, await body(request), actor));
-    return json((await listClubs(db)).map(clubInfo));
+    return json((await listClubs(db)).map((c) => ({ ...clubInfo(c), uploadCodeSet: Boolean((c as { upload_code_hash?: string | null }).upload_code_hash) })));
   }
-  let k = m(/^\/api\/admin\/clubs\/(\d+)$/);
+  if (path === "/api/admin/submissions") return json(await listSubmissions(db, url.searchParams.get("all") ? null : clubId));
+  let k = m(/^\/api\/admin\/submissions\/(\d+)(?:\/(import|dismiss))?$/);
+  if (k) {
+    const id = Number(k[1]);
+    if (!k[2]) return json(await getSubmission(db, id));
+    if (!post) return json({ error: "Not found" }, 404);
+    if (k[2] === "dismiss") {
+      await dismissSubmission(ctx, id, actor);
+      return json({ ok: true });
+    }
+    const b = await body<{ raceId?: number }>(request);
+    return json(await importSubmission(ctx, id, b.raceId, actor));
+  }
+  k = m(/^\/api\/admin\/clubs\/(\d+)\/upload-code$/);
+  if (k && post) {
+    const b = await body<{ code?: string }>(request);
+    await setUploadCode(ctx, Number(k[1]), String(b.code ?? ""), actor);
+    return json({ ok: true });
+  }
+  k = m(/^\/api\/admin\/clubs\/(\d+)$/);
   if (k && post) {
     await updateClub(ctx, Number(k[1]), await body(request), actor);
     return json({ ok: true });

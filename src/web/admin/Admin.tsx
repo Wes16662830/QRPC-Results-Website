@@ -5,7 +5,7 @@ import { fmtDate, fmtDateTime } from "../format";
 import { useApi } from "../hooks";
 import { useSeason } from "../season";
 import { useClub } from "../club";
-import { ClubsCard, ImportCard, JointSources, LocationsPage, MembersPage, NewJointRace, NewManualRace, RaceSetupForm } from "./Clubs";
+import { ClubsCard, ImportCard, SubmissionsCard, JointSources, LocationsPage, MembersPage, NewJointRace, NewManualRace, RaceSetupForm } from "./Clubs";
 import { ChampionshipPage } from "../pages/Championship";
 import { CompetitionResultView } from "../results";
 import type { AdminRaceDetail, CompetitionInfo, CompetitionResult, RaceSummary } from "../types";
@@ -109,6 +109,7 @@ function OverviewPage({ o, reload }: { o: Overview; reload: () => void }) {
         </div>
       )}
       <div className="grid gap-4 md:grid-cols-2">
+        <SubmissionsCard />
         {club && club.source !== "benzing" ? (
           <Card title={club.source === "manual" ? "Spreadsheet results" : "Joint results"}>
             {club.source === "manual" ? (
@@ -120,7 +121,7 @@ function OverviewPage({ o, reload }: { o: Overview; reload: () => void }) {
                 <li>
                   <Link className="underline" to="/admin/races">Races</Link> → New race: date, site, liberation time and night hours.
                 </li>
-                <li>On the race page, download the template, fill it in, upload it, check the preview and import.</li>
+                <li>On the race page, download the template, fill it in, upload it, check the preview and import. Or the club secretary sends it from /submit and you import it from here.</li>
                 <li>Review the drafts and publish.</li>
               </ol>
             ) : (

@@ -15,6 +15,7 @@ import { RulesPage } from "./pages/Rules";
 import { LeaderboardPage } from "./pages/Leaderboard";
 import { LoginPage } from "./pages/Login";
 import { AdminApp } from "./admin/Admin";
+import { SubmitPage } from "./pages/Submit";
 
 const NAV: [string, string][] = [
   ["/", "Home"],
@@ -128,6 +129,7 @@ export function App() {
           <Route path="/fanciers/:id" element={<FancierPage />} />
           <Route path="/rules" element={<RulesPage />} />
           <Route path="/leaderboard" element={<LeaderboardPage />} />
+          <Route path="/submit" element={<SubmitPage />} />
           <Route path="/admin/*" element={<AdminApp />} />
           <Route path="*" element={<p className="text-muted">Page not found.</p>} />
         </Routes>

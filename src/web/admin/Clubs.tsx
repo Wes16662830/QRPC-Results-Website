@@ -3,7 +3,7 @@ import { useEffect, useState } from "react";
 import { Link, useNavigate } from "react-router";
 import { get, post } from "../api";
 import { useClub, type ClubInfo } from "../club";
-import { fmtDate, fmtKm, fmtSpeed } from "../format";
+import { fmtDate, fmtDateTime, fmtKm, fmtSpeed } from "../format";
 import { useApi } from "../hooks";
 import type { RaceSummary } from "../types";
 import { Card, ErrorBox, Loading, Notice, PageTitle, TableWrap } from "../ui";
@@ -22,6 +22,141 @@ export interface Location {
   name: string;
   lat: number;
   lon: number;
+}
+
+export interface Submission {
+  id: number;
+  clubId: number;
+  raceId: number | null;
+  raceName: string | null;
+  raceDate: string | null;
+  submittedBy: string;
+  note: string;
+  filename: string;
+  createdAt: string;
+  status: "pending" | "imported" | "dismissed";
+  handledAt: string | null;
+  handledBy: string | null;
+  hasFile: boolean;
+  arrivals: number;
+  fanciers: number;
+}
+interface SubmissionDetail extends Submission {
+  arrivalRows: ParsedSheet["arrivals"];
+  basketingRows: ParsedSheet["basketing"];
+  fileBase64: string | null;
+}
+
+function downloadBase64(b64: string, filename: string) {
+  const bin = atob(b64);
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(new Blob([bytes], { type: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" }));
+  a.download = filename;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 10_000);
+}
+
+/** Overview card: race sheets the spreadsheet clubs sent in, across all clubs. */
+export function SubmissionsCard() {
+  const { clubs, setOrg } = useClub();
+  const navigate = useNavigate();
+  const { data, reload } = useApi<Submission[]>("/api/admin/submissions?all=1");
+  const act = useAction();
+  if (!clubs.some((c) => c.source === "manual")) return null;
+  const pending = (data ?? []).filter((x) => x.status === "pending");
+  const done = (data ?? []).filter((x) => x.status !== "pending").slice(0, 5);
+  const clubName = (id: number) => clubs.find((c) => c.id === id)?.shortName ?? "";
+  return (
+    <Card title={`Race sheets sent in${pending.length ? ` (${pending.length} waiting)` : ""}`}>
+      <p className="mb-2 text-sm text-muted">
+        Club secretaries send sheets from <Link className="underline" to="/submit">/submit</Link> with their club's upload code (set it in Settings → Clubs). Nothing is
+        imported until you check it on the race page.
+      </p>
+      {!data ? (
+        <Loading />
+      ) : pending.length === 0 ? (
+        <p className="text-sm">Nothing waiting.</p>
+      ) : (
+        <ul className="divide-y divide-line text-sm">
+          {pending.map((x) => (
+            <li key={x.id} className="py-2">
+              <div>
+                <strong>{clubName(x.clubId)}</strong> · {x.raceName ? `${x.raceName} (${fmtDate(x.raceDate!)})` : "race not picked"} · {x.fanciers} fanciers, {x.arrivals} birds home
+              </div>
+              <div className="text-xs text-muted">
+                {x.filename} from {x.submittedBy}, {fmtDateTime(x.createdAt)}
+              </div>
+              {x.note && <div className="text-xs">“{x.note}”</div>}
+              <div className="mt-1 flex flex-wrap gap-2">
+                {x.raceId !== null ? (
+                  <button
+                    className="btn btn-primary"
+                    onClick={() => {
+                      setOrg(x.clubId);
+                      navigate(`/admin/races/${x.raceId}`);
+                    }}
+                  >
+                    Open race to check
+                  </button>
+                ) : (
+                  <button
+                    className="btn btn-primary"
+                    onClick={() => {
+                      setOrg(x.clubId);
+                      navigate("/admin/races");
+                    }}
+                  >
+                    Create or open the race
+                  </button>
+                )}
+                {x.hasFile && (
+                  <button
+                    className="btn"
+                    onClick={() =>
+                      void act.run(async () => {
+                        const d = await get<SubmissionDetail>(`/api/admin/submissions/${x.id}`);
+                        if (d.fileBase64) downloadBase64(d.fileBase64, d.filename);
+                      }, "Downloaded.")
+                    }
+                  >
+                    Original file
+                  </button>
+                )}
+                <button
+                  className="btn"
+                  disabled={act.busy}
+                  onClick={() => {
+                    if (confirm(`Dismiss ${x.filename}? It won't be imported.`))
+                      void act.run(async () => {
+                        await post(`/api/admin/submissions/${x.id}/dismiss`, {});
+                        reload();
+                      }, "Dismissed.");
+                  }}
+                >
+                  Dismiss
+                </button>
+              </div>
+            </li>
+          ))}
+        </ul>
+      )}
+      {done.length > 0 && (
+        <details className="mt-2 text-xs text-muted">
+          <summary className="cursor-pointer">Recently handled</summary>
+          <ul>
+            {done.map((x) => (
+              <li key={x.id}>
+                {clubName(x.clubId)} · {x.filename} · {x.status} by {x.handledBy} {fmtDateTime(x.handledAt)}
+              </li>
+            ))}
+          </ul>
+        </details>
+      )}
+      {act.view}
+    </Card>
+  );
 }
 
 const fmtCoord = (v: number | null) => (v === null ? "" : String(v));
@@ -44,6 +179,7 @@ export function ClubsCard() {
           <ClubRow key={`${c.id}-${c.name}-${c.shortName}`} club={c} onSaved={reloadClubs} />
         ))}
       </ul>
+      {clubs.some((c) => c.source === "manual") && <UploadCodes />}
       <form
         className="flex flex-wrap items-end gap-2 text-sm"
         onSubmit={(e) => {
@@ -72,6 +208,50 @@ export function ClubsCard() {
       </form>
       {add.view}
     </Card>
+  );
+}
+
+/** Upload codes let a club's secretary send race sheets from /submit without admin access. */
+function UploadCodes() {
+  const { data, reload } = useApi<(ClubInfo & { uploadCodeSet: boolean })[]>("/api/admin/clubs");
+  const manual = (data ?? []).filter((c) => c.source === "manual");
+  return (
+    <div className="mb-4 rounded-lg border border-line p-3 text-sm">
+      <strong>Upload codes</strong>
+      <p className="mb-2 text-xs text-muted">
+        Give the club secretary the link {location.origin}/submit and this code. They also need the site password. Changing the code stops the old one
+        working.
+      </p>
+      {manual.map((c) => (
+        <UploadCodeRow key={c.id} club={c} set={c.uploadCodeSet} onSaved={reload} />
+      ))}
+    </div>
+  );
+}
+
+function UploadCodeRow({ club, set, onSaved }: { club: ClubInfo; set: boolean; onSaved: () => void }) {
+  const [code, setCode] = useState("");
+  const save = useAction();
+  return (
+    <form
+      className="mb-1 flex flex-wrap items-center gap-2"
+      onSubmit={(e) => {
+        e.preventDefault();
+        void save.run(async () => {
+          await post(`/api/admin/clubs/${club.id}/upload-code`, { code });
+          setCode("");
+          onSaved();
+        }, "Upload code saved. Send it to the club secretary.");
+      }}
+    >
+      <span className="w-28">{club.shortName}</span>
+      <span className={`w-20 text-xs ${set ? "text-good" : "text-bad"}`}>{set ? "Set" : "Not set"}</span>
+      <input className="input max-w-56 flex-1" autoComplete="off" placeholder={set ? "New code" : "At least 6 characters"} value={code} onChange={(e) => setCode(e.target.value)} />
+      <button className="btn" disabled={save.busy || code.trim().length < 6}>
+        {set ? "Change" : "Set"}
+      </button>
+      {save.view}
+    </form>
   );
 }
 
@@ -391,8 +571,27 @@ export function ImportCard({ race, onImported }: { race: RaceSummary; onImported
   const [sheet, setSheet] = useState<(ParsedSheet & { filename: string }) | null>(null);
   const [preview, setPreview] = useState<Preview | null>(null);
   const [readError, setReadError] = useState<string | null>(null);
+  /** The sheet came from the drop-off page (importing it also marks it handled). */
+  const [fromSubmission, setFromSubmission] = useState<number | null>(null);
   const act = useAction();
   const ready = Boolean(race.locationId && race.liberationTime);
+  const subs = useApi<Submission[]>("/api/admin/submissions");
+  const waiting = (subs.data ?? []).filter((x) => x.status === "pending" && (x.raceId === race.id || x.raceId === null));
+
+  async function checkSubmission(id: number) {
+    setSheet(null);
+    setPreview(null);
+    setReadError(null);
+    try {
+      const s = await get<SubmissionDetail>(`/api/admin/submissions/${id}`);
+      const parsed = { arrivals: s.arrivalRows, basketing: s.basketingRows, filename: s.filename };
+      setSheet(parsed);
+      setFromSubmission(id);
+      setPreview(await post<Preview>(`/api/admin/races/${race.id}/preview`, parsed));
+    } catch (e) {
+      setReadError((e as Error).message);
+    }
+  }
 
   async function template() {
     const [{ buildTemplate }, members, locations] = await Promise.all([import("./excel"), get<Member[]>("/api/admin/members"), get<Location[]>("/api/admin/locations")]);
@@ -408,6 +607,7 @@ export function ImportCard({ race, onImported }: { race: RaceSummary; onImported
   }
 
   async function choose(file: File | undefined) {
+    setFromSubmission(null);
     setSheet(null);
     setPreview(null);
     setReadError(null);
@@ -439,6 +639,25 @@ export function ImportCard({ race, onImported }: { race: RaceSummary; onImported
         <li>Fill in birds basketed per member and one row per bird home with its clock time.</li>
         <li>Upload it here. The site checks every row and shows the result before anything is saved.</li>
       </ol>
+      {waiting.length > 0 && (
+        <div className="mb-3 rounded-lg border border-line p-3 text-sm">
+          <strong>Sent in by the club</strong>
+          <ul className="mt-1 space-y-1">
+            {waiting.map((x) => (
+              <li key={x.id} className="flex flex-wrap items-center gap-2">
+                <span className="min-w-0 flex-1">
+                  {x.filename} · {x.submittedBy} · {fmtDateTime(x.createdAt)}
+                  {x.raceId === null ? " · no race picked" : ""}
+                  {x.note ? <span className="block text-xs text-muted">“{x.note}”</span> : null}
+                </span>
+                <button className="btn" disabled={!ready} onClick={() => void checkSubmission(x.id)}>
+                  {fromSubmission === x.id ? "Checked below" : "Check"}
+                </button>
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
       <input
         type="file"
         accept=".xlsx,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
@@ -522,8 +741,13 @@ export function ImportCard({ race, onImported }: { race: RaceSummary; onImported
                 disabled={act.busy}
                 onClick={() =>
                   void act.run(async () => {
-                    const r = await post<{ changed: boolean; warnings: string[] }>(`/api/admin/races/${race.id}/import`, sheet);
+                    const r = await post<{ changed: boolean; warnings: string[] }>(
+                      fromSubmission ? `/api/admin/submissions/${fromSubmission}/import` : `/api/admin/races/${race.id}/import`,
+                      fromSubmission ? { raceId: race.id } : sheet,
+                    );
                     setSheet(null);
+                    setFromSubmission(null);
+                    subs.reload();
                     setPreview(null);
                     await onImported();
                     return r;
